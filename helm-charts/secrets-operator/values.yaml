@@ -73,6 +73,17 @@ scopedRBAC: false
 # @type: boolean
 namespaceIsolation: false
 
+# The cluster's GCP workload identity, used by GCP ID Token Auth with a serviceAccountRef. Usually left empty: the
+# operator reads it from the cluster's fleet membership (on-prem Anthos, attached clusters), or from the metadata
+# server on GKE. Set both when the operator can't read the membership, such as with scopedRBAC. Get them with:
+#   gcloud container fleet memberships describe <membership> \
+#     --format="value(authority.workloadIdentityPool,authority.identityProvider)"
+gcpWorkloadIdentity:
+  # -- Workload identity pool, such as <project>.svc.id.goog
+  pool: ""
+  # -- Workload identity provider, such as https://gkehub.googleapis.com/projects/<project>/locations/global/memberships/<membership>
+  provider: ""
+
 # -- Max concurrent reconciles for each of InfisicalStaticSecret and InfisicalStaticSecretPush. Must be at least 1.
 maxConcurrency: 1
 

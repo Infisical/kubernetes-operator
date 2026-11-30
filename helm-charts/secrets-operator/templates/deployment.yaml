@@ -32,6 +32,12 @@ spec:
         {{- if .Values.namespaceIsolation }}
         - --namespace-isolation
         {{- end }}
+        {{- with .Values.gcpWorkloadIdentity }}
+        {{- if or .pool .provider }}
+        - --gcp-workload-identity-pool={{ .pool }}
+        - --gcp-workload-identity-provider={{ .provider }}
+        {{- end }}
+        {{- end }}
         {{- $namespaces := (include "secrets-operator.scopedNamespaces" . | fromJson).list }}
         {{- if and $namespaces .Values.scopedRBAC }}
         - --namespaces={{ join "," $namespaces }}

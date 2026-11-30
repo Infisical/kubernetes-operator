@@ -139,6 +139,12 @@ type AzureAuthConfig struct {
 type GCPIdTokenAuthConfig struct {
 	// +kubebuilder:validation:Required
 	IdentityIDRef SecretReference `json:"identityIdRef"`
+
+	// The Kubernetes service account to authenticate as, through the Google service account set in its
+	// `iam.gke.io/gcp-service-account` annotation with Workload Identity, on GKE or on clusters registered to a fleet.
+	// When not set, the operator authenticates as its own service account.
+	// +kubebuilder:validation:Optional
+	ServiceAccountRef *NamespacedName `json:"serviceAccountRef,omitempty"`
 }
 
 type GCPIamAuthConfig struct {

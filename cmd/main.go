@@ -88,6 +88,8 @@ func main() {
 	var deprecatedScopedNamespaceWarning bool
 	var maxConcurrency int
 	var namespaceIsolation bool
+	var gcpWorkloadIdentityPool string
+	var gcpWorkloadIdentityProvider string
 
 	var tlsOpts []func(*tls.Config)
 	flag.IntVar(&maxConcurrency, "max-concurrency", 1,
@@ -96,6 +98,12 @@ func main() {
 	flag.BoolVar(&namespaceIsolation, "namespace-isolation", false,
 		"If set, v1beta1 resources can only reference objects in their own namespace, including the default InfisicalAuth "+
 			"and InfisicalConnection. v1alpha1 resources aren't restricted.")
+	flag.StringVar(&gcpWorkloadIdentityPool, "gcp-workload-identity-pool", "",
+		"The cluster's GCP workload identity pool, such as <project>.svc.id.goog, for GCP ID Token Auth with a service account. "+
+			"Set it with --gcp-workload-identity-provider. If empty, it's read from the cluster's fleet membership, or from the GKE metadata server.")
+	flag.StringVar(&gcpWorkloadIdentityProvider, "gcp-workload-identity-provider", "",
+		"The cluster's GCP workload identity provider, such as https://gkehub.googleapis.com/projects/<project>/locations/global/memberships/<membership>. "+
+			"Set it with --gcp-workload-identity-pool. If empty, it's read from the cluster's fleet membership, or from the GKE metadata server.")
 	flag.BoolVar(&deprecatedScopedNamespaceWarning, "deprecated-scoped-namespace-warning", false, "If true, logs a deprecation warning for the scopedNamespace field")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -277,6 +285,13 @@ func main() {
 	if namespaceIsolation {
 		setupLog.Info("Namespace isolation is enabled: v1beta1 resources can only reference objects in their own namespace")
 	}
+
+	if (gcpWorkloadIdentityPool == "") != (gcpWorkloadIdentityProvider == "") {
+		setupLog.Error(nil, "--gcp-workload-identity-pool and --gcp-workload-identity-provider must be set together")
+		os.Exit(1)
+	}
+	config.GCP_WORKLOAD_IDENTITY_POOL = gcpWorkloadIdentityPool
+	config.GCP_WORKLOAD_IDENTITY_PROVIDER = gcpWorkloadIdentityProvider
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), managerOptions)
 	if err != nil {

@@ -159,12 +159,16 @@ func (g *gcpIdTokenAuth) serviceAccountIdToken(
 	serviceAccountTokenAudiences []string,
 	audience string,
 ) (string, error) {
+	// The default assumes the GKE cluster's workload pool is in its own project. The metadata server doesn't say which
+	// pool the cluster uses, so a pool in another project, such as a fleet host project's, needs "audience".
+	var defaultIdentityPool string
 	if stsAudience == "" {
 		identityPool, identityProvider, err := g.gkeIdentity(ctx)
 		if err != nil {
 			return "", fmt.Errorf("unable to look up the GKE cluster's workload identity pool, set \"audience\" if the cluster isn't on GKE: %w", err)
 		}
 		stsAudience = fmt.Sprintf("identitynamespace:%s:%s", identityPool, identityProvider)
+		defaultIdentityPool = identityPool
 	}
 	if len(serviceAccountTokenAudiences) == 0 {
 		serviceAccountTokenAudiences = []string{defaultServiceAccountTokenAudience(stsAudience)}
@@ -190,6 +194,11 @@ func (g *gcpIdTokenAuth) serviceAccountIdToken(
 		Scope: "https://www.googleapis.com/auth/iam",
 	}).Context(ctx).Do()
 	if err != nil {
+		if defaultIdentityPool != "" {
+			return "", fmt.Errorf("unable to exchange the token of service account %s/%s with Google, using the workload pool %q "+
+				"of the cluster's project. Set \"audience\" if the cluster uses a pool in another project: %w",
+				namespace, name, defaultIdentityPool, err)
+		}
 		return "", fmt.Errorf("unable to exchange the token of service account %s/%s with Google: %w", namespace, name, err)
 	}
 

@@ -151,8 +151,10 @@ spec:
                           `identitynamespace:<pool>:<provider>` for fleet clusters, with the values from
                           `gcloud container fleet memberships describe`, or the provider's resource name,
                           `//iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`,
-                          for a pool you created. When not set, the GKE cluster's own pool and provider are used, read from the metadata
-                          server.
+                          for a pool you created. When not set, the operator must run on GKE, and it uses the pool
+                          `<cluster-project>.svc.id.goog` with the cluster's own provider, built from the metadata server. Set it when the
+                          cluster's workload pool is in another project, such as a fleet host project, with
+                          `identitynamespace:<pool>:https://container.googleapis.com/v1/projects/<cluster-project>/locations/<location>/clusters/<cluster>`.
                         type: string
                       serviceAccountRef:
                         description: |-

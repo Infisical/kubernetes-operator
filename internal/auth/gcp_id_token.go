@@ -26,14 +26,8 @@ type gcpIdTokenAuth struct {
 	client          client.Client
 	namespaceScoped bool
 
-	// The fields below are used to authenticate as a service account through Workload Identity
-	metadataClient            gcpMetadataClient
-	createServiceAccountToken func(ctx context.Context, namespace, name string, audiences []string) (string, error)
-}
-
-type gcpMetadataClient interface {
-	ProjectIDWithContext(ctx context.Context) (string, error)
-	InstanceAttributeValueWithContext(ctx context.Context, attr string) (string, error)
+	// metadataClient reads the GKE cluster's workload identity when workloadIdentity.audience isn't set
+	metadataClient *metadata.Client
 }
 
 func NewGCPIdTokenAuth(client client.Client, namespaceScoped bool) InfisicalAuthStrategy {
@@ -42,8 +36,7 @@ func NewGCPIdTokenAuth(client client.Client, namespaceScoped bool) InfisicalAuth
 		namespaceScoped: namespaceScoped,
 		// The metadata package's default client skips HTTP_PROXY, which can't reach the node-local metadata server,
 		// and honors GCE_METADATA_HOST
-		metadataClient:            metadata.NewClient(nil),
-		createServiceAccountToken: createServiceAccountToken,
+		metadataClient: metadata.NewClient(nil),
 	}
 }
 
@@ -177,7 +170,7 @@ func (g *gcpIdTokenAuth) serviceAccountIdToken(
 		serviceAccountTokenAudiences = []string{defaultServiceAccountTokenAudience(stsAudience)}
 	}
 
-	serviceAccountToken, err := g.createServiceAccountToken(ctx, namespace, name, serviceAccountTokenAudiences)
+	serviceAccountToken, err := createServiceAccountToken(ctx, namespace, name, serviceAccountTokenAudiences)
 	if err != nil {
 		return "", err
 	}

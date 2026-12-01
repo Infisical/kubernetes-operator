@@ -146,11 +146,13 @@ spec:
                     properties:
                       audience:
                         description: |-
-                          The workload identity pool provider that Google exchanges the service account's token with. Use
+                          The audience Google's STS checks, which names the workload identity pool and provider to exchange the service
+                          account's token with. It's the `audience` in a Google credential configuration file. Use
                           `identitynamespace:<pool>:<provider>` for fleet clusters, with the values from
                           `gcloud container fleet memberships describe`, or the provider's resource name,
                           `//iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`,
-                          for a pool you created. When not set, the GKE cluster's own provider is used, read from the metadata server.
+                          for a pool you created. When not set, the GKE cluster's own pool and provider are used, read from the metadata
+                          server.
                         type: string
                       serviceAccountRef:
                         description: |-
@@ -167,9 +169,10 @@ spec:
                         type: object
                       serviceAccountTokenAudiences:
                         description: |-
-                          The audiences of the service account's token. Only used with `audience`. Defaults to the pool for
-                          `identitynamespace:<pool>:<provider>`, and to `https://iam.googleapis.com/` followed by the provider's resource
-                          name for a pool you created, which is the provider's default allowed audience.
+                          The `aud` claim of the Kubernetes service account token the operator creates and sends to Google's STS. It must
+                          be an audience the provider in `audience` accepts. Only used with `audience`. Defaults to the pool for
+                          `identitynamespace:<pool>:<provider>`, and to `https:` followed by the provider's resource name for a pool you
+                          created, which is the provider's default allowed audience. Set it when the provider has custom allowed audiences.
                         items:
                           type: string
                         type: array

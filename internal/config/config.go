@@ -63,13 +63,6 @@ var API_LOG_WRITER io.Writer = GetDefaultLogWriter().Writer()
 // object a v1beta1 resource references must be in that resource's own namespace.
 var NAMESPACE_ISOLATION bool
 
-// GCP_WORKLOAD_IDENTITY_POOL and GCP_WORKLOAD_IDENTITY_PROVIDER are set once at startup from
-// --gcp-workload-identity-pool and --gcp-workload-identity-provider. When set, GCP ID Token Auth with a
-// service account uses them instead of reading the cluster's workload identity from its fleet membership or the
-// GKE metadata server.
-var GCP_WORKLOAD_IDENTITY_POOL string
-var GCP_WORKLOAD_IDENTITY_PROVIDER string
-
 func ParseInfisicalGlobalConfig(rawMap map[string]string) (InfisicalGlobalConfig, error) {
 	config := InfisicalGlobalConfig{}
 

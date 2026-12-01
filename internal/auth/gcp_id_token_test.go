@@ -14,6 +14,8 @@ import (
 )
 
 var _ = Describe("GCP ID Token Auth", func() {
+	serviceAccountRef := secretsv1beta1.NamespacedName{Name: "my-sa", Namespace: "default"}
+
 	It("should fail when .spec.gcpIdToken is nil", func() {
 		provider := auth.NewGCPIdTokenAuth(k8sClient, false)
 		authCR := newInfisicalAuth(secretsv1beta1.GCPIdTokenAuth)
@@ -33,42 +35,54 @@ var _ = Describe("GCP ID Token Auth", func() {
 		Expect(provider.Validate(ctx, authCR)).To(Succeed())
 	})
 
-	It("should fail when serviceAccountRef is set without a name", func() {
-		provider := auth.NewGCPIdTokenAuth(k8sClient, false)
-		authCR := newInfisicalAuth(secretsv1beta1.GCPIdTokenAuth)
-		authCR.Spec.GCPIdToken = &secretsv1beta1.GCPIdTokenAuthConfig{
-			IdentityIDRef:     secretsv1beta1.SecretReference{Name: "gcp-id-token-identity-id", Namespace: "default", Key: "value"},
-			ServiceAccountRef: &secretsv1beta1.NamespacedName{Name: "", Namespace: "default"},
-		}
+	DescribeTable("workloadIdentity validation",
+		func(workloadIdentity secretsv1beta1.GCPWorkloadIdentityConfig, expectedError string) {
+			provider := auth.NewGCPIdTokenAuth(k8sClient, false)
+			authCR := newInfisicalAuth(secretsv1beta1.GCPIdTokenAuth)
+			authCR.Spec.GCPIdToken = &secretsv1beta1.GCPIdTokenAuthConfig{
+				IdentityIDRef:    secretsv1beta1.SecretReference{Name: "gcp-id-token-identity-id", Namespace: "default", Key: "value"},
+				WorkloadIdentity: &workloadIdentity,
+			}
 
-		err := provider.Validate(ctx, authCR)
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("serviceAccountRef.name"))
-	})
-
-	It("should fail when serviceAccountRef is set without a namespace", func() {
-		provider := auth.NewGCPIdTokenAuth(k8sClient, false)
-		authCR := newInfisicalAuth(secretsv1beta1.GCPIdTokenAuth)
-		authCR.Spec.GCPIdToken = &secretsv1beta1.GCPIdTokenAuthConfig{
-			IdentityIDRef:     secretsv1beta1.SecretReference{Name: "gcp-id-token-identity-id", Namespace: "default", Key: "value"},
-			ServiceAccountRef: &secretsv1beta1.NamespacedName{Name: "my-sa", Namespace: ""},
-		}
-
-		err := provider.Validate(ctx, authCR)
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("serviceAccountRef.namespace"))
-	})
-
-	It("should succeed when serviceAccountRef name and namespace are set", func() {
-		provider := auth.NewGCPIdTokenAuth(k8sClient, false)
-		authCR := newInfisicalAuth(secretsv1beta1.GCPIdTokenAuth)
-		authCR.Spec.GCPIdToken = &secretsv1beta1.GCPIdTokenAuthConfig{
-			IdentityIDRef:     secretsv1beta1.SecretReference{Name: "gcp-id-token-identity-id", Namespace: "default", Key: "value"},
-			ServiceAccountRef: &secretsv1beta1.NamespacedName{Name: "my-sa", Namespace: "default"},
-		}
-
-		Expect(provider.Validate(ctx, authCR)).To(Succeed())
-	})
+			err := provider.Validate(ctx, authCR)
+			if expectedError == "" {
+				Expect(err).ToNot(HaveOccurred())
+			} else {
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(expectedError))
+			}
+		},
+		Entry("service account only", secretsv1beta1.GCPWorkloadIdentityConfig{
+			ServiceAccountRef: serviceAccountRef,
+		}, ""),
+		Entry("service account without a name", secretsv1beta1.GCPWorkloadIdentityConfig{
+			ServiceAccountRef: secretsv1beta1.NamespacedName{Namespace: "default"},
+		}, "serviceAccountRef.name"),
+		Entry("service account without a namespace", secretsv1beta1.GCPWorkloadIdentityConfig{
+			ServiceAccountRef: secretsv1beta1.NamespacedName{Name: "my-sa"},
+		}, "serviceAccountRef.namespace"),
+		Entry("fleet audience", secretsv1beta1.GCPWorkloadIdentityConfig{
+			ServiceAccountRef: serviceAccountRef,
+			Audience:          "identitynamespace:my-project.svc.id.goog:https://gkehub.googleapis.com/projects/my-project/locations/global/memberships/my-cluster",
+		}, ""),
+		Entry("own pool audience", secretsv1beta1.GCPWorkloadIdentityConfig{
+			ServiceAccountRef: serviceAccountRef,
+			Audience:          "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/my-pool/providers/my-provider",
+		}, ""),
+		Entry("other audience with token audiences", secretsv1beta1.GCPWorkloadIdentityConfig{
+			ServiceAccountRef:            serviceAccountRef,
+			Audience:                     "my-audience",
+			ServiceAccountTokenAudiences: []string{"my-token-audience"},
+		}, ""),
+		Entry("other audience without token audiences", secretsv1beta1.GCPWorkloadIdentityConfig{
+			ServiceAccountRef: serviceAccountRef,
+			Audience:          "my-audience",
+		}, `"workloadIdentity.serviceAccountTokenAudiences" is required`),
+		Entry("token audiences without audience", secretsv1beta1.GCPWorkloadIdentityConfig{
+			ServiceAccountRef:            serviceAccountRef,
+			ServiceAccountTokenAudiences: []string{"my-token-audience"},
+		}, `"workloadIdentity.serviceAccountTokenAudiences" can only be set with "workloadIdentity.audience"`),
+	)
 
 	// The Authenticate tests below fail before any call to Google. The exchange with Google itself is tested
 	// manually, against a real cluster.
@@ -83,8 +97,10 @@ var _ = Describe("GCP ID Token Auth", func() {
 		authWithServiceAccount := func(name string) *secretsv1beta1.InfisicalAuth {
 			authCR := newInfisicalAuth(secretsv1beta1.GCPIdTokenAuth)
 			authCR.Spec.GCPIdToken = &secretsv1beta1.GCPIdTokenAuthConfig{
-				IdentityIDRef:     secretsv1beta1.SecretReference{Name: identitySecretName, Namespace: "default", Key: "value"},
-				ServiceAccountRef: &secretsv1beta1.NamespacedName{Name: name, Namespace: "default"},
+				IdentityIDRef: secretsv1beta1.SecretReference{Name: identitySecretName, Namespace: "default", Key: "value"},
+				WorkloadIdentity: &secretsv1beta1.GCPWorkloadIdentityConfig{
+					ServiceAccountRef: secretsv1beta1.NamespacedName{Name: name, Namespace: "default"},
+				},
 			}
 			return authCR
 		}

@@ -311,10 +311,12 @@ var _ = Describe("InfisicalAuth Controller with namespace isolation", func() {
 		}, `.spec.kubernetes.serviceAccountRef must be in this resource's namespace "default", not "team-b"`),
 		Entry("a GCP ID Token ServiceAccount", "auth-isolation-gcp-service-account", func(spec *secretsv1beta1.InfisicalAuthSpec) {
 			spec.GCPIdToken = &secretsv1beta1.GCPIdTokenAuthConfig{
-				IdentityIDRef:     secretsv1beta1.SecretReference{Name: "identity", Namespace: "default", Key: "id"},
-				ServiceAccountRef: &secretsv1beta1.NamespacedName{Name: "app", Namespace: "team-b"},
+				IdentityIDRef: secretsv1beta1.SecretReference{Name: "identity", Namespace: "default", Key: "id"},
+				WorkloadIdentity: &secretsv1beta1.GCPWorkloadIdentityConfig{
+					ServiceAccountRef: secretsv1beta1.NamespacedName{Name: "app", Namespace: "team-b"},
+				},
 			}
-		}, `.spec.gcpIdToken.serviceAccountRef must be in this resource's namespace "default", not "team-b"`),
+		}, `.spec.gcpIdToken.workloadIdentity.serviceAccountRef must be in this resource's namespace "default", not "team-b"`),
 		Entry("a credentials Secret", "auth-isolation-secret", func(spec *secretsv1beta1.InfisicalAuthSpec) {
 			spec.Kubernetes.IdentityIDRef.Namespace = "team-b"
 		}, `the Secret "identity" must be in this resource's namespace "default", not "team-b"`),

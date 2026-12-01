@@ -104,8 +104,8 @@ func EnforceAuthNamespaceIsolation(infisicalAuth *v1beta1.InfisicalAuth) error {
 			return err
 		}
 	}
-	if gcp := infisicalAuth.Spec.GCPIdToken; gcp != nil && gcp.ServiceAccountRef != nil {
-		if err := util.CheckNamespaceIsolation(namespace, gcp.ServiceAccountRef.Namespace, ".spec.gcpIdToken.serviceAccountRef"); err != nil {
+	if gcp := infisicalAuth.Spec.GCPIdToken; gcp != nil && gcp.WorkloadIdentity != nil {
+		if err := util.CheckNamespaceIsolation(namespace, gcp.WorkloadIdentity.ServiceAccountRef.Namespace, ".spec.gcpIdToken.workloadIdentity.serviceAccountRef"); err != nil {
 			return err
 		}
 	}

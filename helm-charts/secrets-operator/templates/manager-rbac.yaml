@@ -56,12 +56,6 @@ rules:
   verbs:
   - create
 - apiGroups:
-  - hub.gke.io
-  resources:
-  - memberships
-  verbs:
-  - get
-- apiGroups:
   - secrets.infisical.com
   resources:
   - clustergenerators

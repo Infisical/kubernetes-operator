@@ -104,6 +104,11 @@ func EnforceAuthNamespaceIsolation(infisicalAuth *v1beta1.InfisicalAuth) error {
 			return err
 		}
 	}
+	if gcp := infisicalAuth.Spec.GCPIdToken; gcp != nil && gcp.WorkloadIdentity != nil {
+		if err := util.CheckNamespaceIsolation(namespace, gcp.WorkloadIdentity.ServiceAccountRef.Namespace, ".spec.gcpIdToken.workloadIdentity.serviceAccountRef"); err != nil {
+			return err
+		}
+	}
 	if k8s := infisicalAuth.Spec.Kubernetes; k8s != nil {
 		return util.CheckNamespaceIsolation(namespace, k8s.ServiceAccountRef.Namespace, ".spec.kubernetes.serviceAccountRef")
 	}

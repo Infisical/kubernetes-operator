@@ -139,6 +139,37 @@ type AzureAuthConfig struct {
 type GCPIdTokenAuthConfig struct {
 	// +kubebuilder:validation:Required
 	IdentityIDRef SecretReference `json:"identityIdRef"`
+
+	// Authenticates as a Kubernetes service account through Workload Identity, instead of as the operator's own
+	// service account.
+	// +kubebuilder:validation:Optional
+	WorkloadIdentity *GCPWorkloadIdentityConfig `json:"workloadIdentity,omitempty"`
+}
+
+type GCPWorkloadIdentityConfig struct {
+	// The Kubernetes service account to authenticate as, through the Google service account set in its
+	// `iam.gke.io/gcp-service-account` annotation.
+	// +kubebuilder:validation:Required
+	ServiceAccountRef NamespacedName `json:"serviceAccountRef"`
+
+	// The audience Google's STS checks, which names the workload identity pool and provider to exchange the service
+	// account's token with. It's the `audience` in a Google credential configuration file. Use
+	// `identitynamespace:<pool>:<provider>` for fleet clusters, with the values from
+	// `gcloud container fleet memberships describe`, or the provider's resource name,
+	// `//iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`,
+	// for a pool you created. When not set, the operator must run on GKE, and it uses the pool
+	// `<cluster-project>.svc.id.goog` with the cluster's own provider, built from the metadata server. Set it when the
+	// cluster's workload pool is in another project, such as a fleet host project, with
+	// `identitynamespace:<pool>:https://container.googleapis.com/v1/projects/<cluster-project>/locations/<location>/clusters/<cluster>`.
+	// +kubebuilder:validation:Optional
+	Audience string `json:"audience,omitempty"`
+
+	// The `aud` claim of the Kubernetes service account token the operator creates and sends to Google's STS. It must
+	// be an audience the provider in `audience` accepts. Only used with `audience`. Defaults to the pool for
+	// `identitynamespace:<pool>:<provider>`, and to `https:` followed by the provider's resource name for a pool you
+	// created, which is the provider's default allowed audience. Set it when the provider has custom allowed audiences.
+	// +kubebuilder:validation:Optional
+	ServiceAccountTokenAudiences []string `json:"serviceAccountTokenAudiences,omitempty"`
 }
 
 type GCPIamAuthConfig struct {

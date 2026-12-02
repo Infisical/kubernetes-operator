@@ -48,7 +48,7 @@ func NewAuthStrategyResolver(client client.Client, cache *cache.AuthCache, logge
 	r.add(v1beta1.KubernetesAuth, NewKubernetesAuth(client, isNamespaceScoped))
 	r.add(v1beta1.AWSIamAuth, NewAWSIamAuth(client))
 	r.add(v1beta1.AzureAuth, NewAzureAuth(client))
-	r.add(v1beta1.GCPIdTokenAuth, NewGCPIdTokenAuth(client))
+	r.add(v1beta1.GCPIdTokenAuth, NewGCPIdTokenAuth(client, isNamespaceScoped))
 	r.add(v1beta1.GCPIamAuth, NewGCPIamAuth(client))
 	r.add(v1beta1.LDAPAuth, NewLDAPAuth(client))
 

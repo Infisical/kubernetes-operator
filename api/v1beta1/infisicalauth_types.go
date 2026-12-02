@@ -148,9 +148,17 @@ type GCPIdTokenAuthConfig struct {
 
 type GCPWorkloadIdentityConfig struct {
 	// The Kubernetes service account to authenticate as, through the Google service account set in its
-	// `iam.gke.io/gcp-service-account` annotation.
+	// `iam.gke.io/gcp-service-account` annotation, or in `credentialConfigRef`.
 	// +kubebuilder:validation:Required
 	ServiceAccountRef NamespacedName `json:"serviceAccountRef"`
+
+	// A ConfigMap key holding a Google credential configuration file of type `external_account`, such as one created
+	// with `gcloud iam workload-identity-pools create-cred-config`. When set, the operator takes the audience from its
+	// `audience`, and the Google service account from its `service_account_impersonation_url`, instead of from
+	// `audience` and the service account's `iam.gke.io/gcp-service-account` annotation. It ignores `credential_source`
+	// and `token_url`, since it creates the service account's token itself and exchanges it with sts.googleapis.com.
+	// +kubebuilder:validation:Optional
+	CredentialConfigRef *ConfigMapReference `json:"credentialConfigRef,omitempty"`
 
 	// The audience Google's STS checks, which names the workload identity pool and provider to exchange the service
 	// account's token with. It's the `audience` in a Google credential configuration file. Use
@@ -161,11 +169,13 @@ type GCPWorkloadIdentityConfig struct {
 	// `<cluster-project>.svc.id.goog` with the cluster's own provider, built from the metadata server. Set it when the
 	// cluster's workload pool is in another project, such as a fleet host project, with
 	// `identitynamespace:<pool>:https://container.googleapis.com/v1/projects/<cluster-project>/locations/<location>/clusters/<cluster>`.
+	// Can't be set with `credentialConfigRef`, which has its own audience.
 	// +kubebuilder:validation:Optional
 	Audience string `json:"audience,omitempty"`
 
 	// The `aud` claim of the Kubernetes service account token the operator creates and sends to Google's STS. It must
-	// be an audience the provider in `audience` accepts. Only used with `audience`. Defaults to the pool for
+	// be an audience the provider in `audience` accepts. Only used with `audience` or `credentialConfigRef`, whose
+	// audience it then refers to. Defaults to the pool for
 	// `identitynamespace:<pool>:<provider>`, and to `https:` followed by the provider's resource name for a pool you
 	// created, which is the provider's default allowed audience. Set it when the provider has custom allowed audiences.
 	// +kubebuilder:validation:Optional

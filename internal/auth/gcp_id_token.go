@@ -2,7 +2,9 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -21,6 +23,8 @@ import (
 )
 
 const gcpServiceAccountAnnotation = "iam.gke.io/gcp-service-account"
+
+var serviceAccountImpersonationURLPattern = regexp.MustCompile(`/serviceAccounts/([^/:]+):generateAccessToken$`)
 
 type gcpIdTokenAuth struct {
 	client          client.Client
@@ -58,8 +62,19 @@ func (g *gcpIdTokenAuth) Validate(ctx context.Context, auth *v1beta1.InfisicalAu
 		return fmt.Errorf(`"workloadIdentity.serviceAccountRef.name" and "workloadIdentity.serviceAccountRef.namespace" are required`)
 	}
 
-	if len(workloadIdentity.ServiceAccountTokenAudiences) > 0 && workloadIdentity.Audience == "" {
-		return fmt.Errorf(`"workloadIdentity.serviceAccountTokenAudiences" can only be set with "workloadIdentity.audience"`)
+	if ref := workloadIdentity.CredentialConfigRef; ref != nil {
+		if ref.Name == "" || ref.Namespace == "" || ref.Key == "" {
+			return fmt.Errorf(`"workloadIdentity.credentialConfigRef.name", "workloadIdentity.credentialConfigRef.namespace" and ` +
+				`"workloadIdentity.credentialConfigRef.key" are required`)
+		}
+		if workloadIdentity.Audience != "" {
+			return fmt.Errorf(`"workloadIdentity.audience" can't be set with "workloadIdentity.credentialConfigRef", which has its own audience`)
+		}
+	}
+
+	if len(workloadIdentity.ServiceAccountTokenAudiences) > 0 && workloadIdentity.Audience == "" && workloadIdentity.CredentialConfigRef == nil {
+		return fmt.Errorf(`"workloadIdentity.serviceAccountTokenAudiences" can only be set with "workloadIdentity.audience" or ` +
+			`"workloadIdentity.credentialConfigRef"`)
 	}
 
 	if workloadIdentity.Audience != "" && len(workloadIdentity.ServiceAccountTokenAudiences) == 0 &&
@@ -117,8 +132,8 @@ func (g *gcpIdTokenAuth) Authenticate(
 }
 
 // serviceAccountIdTokenFunc returns a token function that mints the ID token as the referenced Kubernetes service
-// account. The service account and its Google service account are looked up once here, so a missing service account
-// or annotation fails before any call to Google.
+// account. The service account, its Google service account and the credential configuration are looked up once here,
+// so a missing or invalid one fails before any call to Google.
 func (g *gcpIdTokenAuth) serviceAccountIdTokenFunc(
 	ctx context.Context,
 	workloadIdentity v1beta1.GCPWorkloadIdentityConfig,
@@ -132,10 +147,23 @@ func (g *gcpIdTokenAuth) serviceAccountIdTokenFunc(
 		return nil, fmt.Errorf("unable to get service account: %w", err)
 	}
 
-	googleServiceAccount := sa.Annotations[gcpServiceAccountAnnotation]
-	if googleServiceAccount == "" {
-		return nil, fmt.Errorf("%w: service account %s/%s has no %q annotation, so there is no Google service account to authenticate as",
-			model.ErrValidation, sa.Namespace, sa.Name, gcpServiceAccountAnnotation)
+	var googleServiceAccount, stsAudience string
+	if ref := workloadIdentity.CredentialConfigRef; ref != nil {
+		credentialConfig, err := g.credentialConfig(ctx, *ref)
+		if err != nil {
+			return nil, err
+		}
+		googleServiceAccount, stsAudience = credentialConfig.googleServiceAccount, credentialConfig.audience
+		if len(workloadIdentity.ServiceAccountTokenAudiences) == 0 && defaultServiceAccountTokenAudience(stsAudience) == "" {
+			return nil, fmt.Errorf(`%w: "workloadIdentity.serviceAccountTokenAudiences" is required when the audience in the `+
+				`credential configuration isn't "identitynamespace:<pool>:<provider>" or "//iam.googleapis.com/<provider>"`, model.ErrValidation)
+		}
+	} else {
+		googleServiceAccount, stsAudience = sa.Annotations[gcpServiceAccountAnnotation], workloadIdentity.Audience
+		if googleServiceAccount == "" {
+			return nil, fmt.Errorf("%w: service account %s/%s has no %q annotation, so there is no Google service account to authenticate as",
+				model.ErrValidation, sa.Namespace, sa.Name, gcpServiceAccountAnnotation)
+		}
 	}
 
 	return func(tokenCtx context.Context, audience string) (string, error) {
@@ -143,8 +171,60 @@ func (g *gcpIdTokenAuth) serviceAccountIdTokenFunc(
 		tokenCtx, cancel := context.WithTimeout(tokenCtx, time.Minute)
 		defer cancel()
 		return g.serviceAccountIdToken(tokenCtx, sa.Namespace, sa.Name, googleServiceAccount,
-			workloadIdentity.Audience, workloadIdentity.ServiceAccountTokenAudiences, audience)
+			stsAudience, workloadIdentity.ServiceAccountTokenAudiences, audience)
 	}, nil
+}
+
+type gcpCredentialConfig struct {
+	audience             string
+	googleServiceAccount string
+}
+
+// credentialConfig reads the audience and the Google service account from a Google credential configuration file
+// stored in a ConfigMap. The file is Google's standard "external_account" credential configuration
+// (https://google.aip.dev/auth/4117), the one Application Default Credentials loads from GOOGLE_APPLICATION_CREDENTIALS
+// and `gcloud iam workload-identity-pools create-cred-config` generates. Google's Fleet Workload Identity Federation
+// guide has workloads mount it from a ConfigMap, so clusters set up that way already have it.
+func (g *gcpIdTokenAuth) credentialConfig(ctx context.Context, ref v1beta1.ConfigMapReference) (gcpCredentialConfig, error) {
+	configMap := &corev1.ConfigMap{}
+	if err := g.client.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, configMap); err != nil {
+		if util.IsNamespaceScopedError(err, g.namespaceScoped) {
+			return gcpCredentialConfig{}, model.NewNamespaceScopedError(err, "credential configuration ConfigMap")
+		}
+		return gcpCredentialConfig{}, fmt.Errorf("unable to get the credential configuration ConfigMap: %w", err)
+	}
+
+	data, ok := configMap.Data[ref.Key]
+	if !ok {
+		return gcpCredentialConfig{}, fmt.Errorf("%w: ConfigMap %s/%s has no key %q",
+			model.ErrValidation, ref.Namespace, ref.Name, ref.Key)
+	}
+	return parseCredentialConfig(data)
+}
+
+func parseCredentialConfig(data string) (gcpCredentialConfig, error) {
+	var file struct {
+		Type                           string `json:"type"`
+		Audience                       string `json:"audience"`
+		ServiceAccountImpersonationURL string `json:"service_account_impersonation_url"`
+	}
+	if err := json.Unmarshal([]byte(data), &file); err != nil {
+		return gcpCredentialConfig{}, fmt.Errorf("%w: the credential configuration isn't valid JSON: %v", model.ErrValidation, err)
+	}
+	if file.Type != "external_account" {
+		return gcpCredentialConfig{}, fmt.Errorf("%w: the credential configuration's type is %q, it must be \"external_account\"",
+			model.ErrValidation, file.Type)
+	}
+	if file.Audience == "" {
+		return gcpCredentialConfig{}, fmt.Errorf("%w: the credential configuration has no \"audience\"", model.ErrValidation)
+	}
+	match := serviceAccountImpersonationURLPattern.FindStringSubmatch(file.ServiceAccountImpersonationURL)
+	if match == nil {
+		return gcpCredentialConfig{}, fmt.Errorf("%w: the credential configuration's \"service_account_impersonation_url\" %q doesn't name "+
+			"a Google service account, it must end with \"/serviceAccounts/<email>:generateAccessToken\"",
+			model.ErrValidation, file.ServiceAccountImpersonationURL)
+	}
+	return gcpCredentialConfig{audience: file.Audience, googleServiceAccount: match[1]}, nil
 }
 
 // serviceAccountIdToken returns an ID token for the Google service account, with the given audience, authenticating

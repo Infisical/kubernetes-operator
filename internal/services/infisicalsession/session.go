@@ -92,7 +92,7 @@ func GetInfisicalConnection(ctx context.Context, c client.Client, isNamespaceSco
 }
 
 // EnforceAuthNamespaceIsolation returns an error when namespace isolation forbids the
-// InfisicalConnection, Secrets, ServiceAccount or ConfigMap that the InfisicalAuth references.
+// InfisicalConnection, Secrets or ServiceAccount that the InfisicalAuth references.
 func EnforceAuthNamespaceIsolation(infisicalAuth *v1beta1.InfisicalAuth) error {
 	namespace := infisicalAuth.Namespace
 
@@ -107,11 +107,6 @@ func EnforceAuthNamespaceIsolation(infisicalAuth *v1beta1.InfisicalAuth) error {
 	if gcp := infisicalAuth.Spec.GCPIdToken; gcp != nil && gcp.WorkloadIdentity != nil {
 		if err := util.CheckNamespaceIsolation(namespace, gcp.WorkloadIdentity.ServiceAccountRef.Namespace, ".spec.gcpIdToken.workloadIdentity.serviceAccountRef"); err != nil {
 			return err
-		}
-		if ref := gcp.WorkloadIdentity.CredentialConfigRef; ref != nil {
-			if err := util.CheckNamespaceIsolation(namespace, ref.Namespace, ".spec.gcpIdToken.workloadIdentity.credentialConfigRef"); err != nil {
-				return err
-			}
 		}
 	}
 	if k8s := infisicalAuth.Spec.Kubernetes; k8s != nil {

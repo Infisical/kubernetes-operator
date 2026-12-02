@@ -19,17 +19,3 @@ type SecretReference struct {
 	// The name of the secret property with the value
 	Key string `json:"key"`
 }
-
-type ConfigMapReference struct {
-	// The name of the Kubernetes ConfigMap
-	// +kubebuilder:validation:Required
-	Name string `json:"name"`
-
-	// The namespace where the Kubernetes ConfigMap is located
-	// +kubebuilder:validation:Required
-	Namespace string `json:"namespace"`
-
-	// The key in the ConfigMap's data that holds the value
-	// +kubebuilder:validation:Required
-	Key string `json:"key"`
-}

@@ -85,7 +85,9 @@ func (r *InfisicalDynamicSecretLeaseReconciler) Reconcile(ctx context.Context, r
 	logger := r.GetLogger(req)
 
 	var leaseCRD secretsv1beta1.InfisicalDynamicSecretLease
-	if err := r.Get(ctx, req.NamespacedName, &leaseCRD); err != nil {
+	// Read from the API server and not from the cache. The status records the lease, and
+	// acting on a copy that misses a lease saved moments ago would create a second one.
+	if err := r.APIReader.Get(ctx, req.NamespacedName, &leaseCRD); err != nil {
 		if util.IsNamespaceScopedError(err, r.IsNamespaceScoped) {
 			return ctrl.Result{}, model.NewNamespaceScopedError(err, "InfisicalDynamicSecretLease")
 		}
@@ -115,6 +117,11 @@ func (r *InfisicalDynamicSecretLeaseReconciler) Reconcile(ctx context.Context, r
 	if err != nil {
 		if result, ok := requeueOnRateLimit(logger, err); ok {
 			return result, nil
+		}
+
+		if nextCheckAfter > 0 {
+			logger.Error(err, fmt.Sprintf("Reconciliation failed, keeping the current lease and checking again after %v", nextCheckAfter.Round(time.Second)))
+			return ctrl.Result{RequeueAfter: nextCheckAfter}, nil
 		}
 
 		return ctrl.Result{}, err

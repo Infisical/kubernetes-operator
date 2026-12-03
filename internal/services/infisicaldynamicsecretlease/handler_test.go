@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -58,8 +59,12 @@ type testEnv struct {
 	infisical *fakeinfisical.Server
 	client    client.Client
 	handler   *svc.InfisicalDynamicSecretLeaseHandler
-	// unwritableTargets holds the names of the target Secrets that can't be created or updated.
+	// unwritableTargets holds the names of the target Secrets that can't be created or
+	// updated, which a dry run reports too.
 	unwritableTargets map[string]bool
+	// failingWrites holds the names of the target Secrets whose writes fail although a
+	// dry run of them succeeds.
+	failingWrites map[string]bool
 }
 
 // newTestEnv starts a fake Infisical with the dynamic secret "postgres" in /databases of
@@ -95,10 +100,13 @@ func newTestEnv(objects ...client.Object) *testEnv {
 	Expect(appsv1.AddToScheme(scheme)).To(Succeed())
 	Expect(v1beta1.AddToScheme(scheme)).To(Succeed())
 
-	env := &testEnv{ctx: context.Background(), infisical: server, unwritableTargets: map[string]bool{}}
+	env := &testEnv{ctx: context.Background(), infisical: server, unwritableTargets: map[string]bool{}, failingWrites: map[string]bool{}}
 
-	failUnwritable := func(obj client.Object) error {
-		if _, isSecret := obj.(*corev1.Secret); isSecret && env.unwritableTargets[obj.GetName()] {
+	beforeWrite := func(obj client.Object, dryRun bool) error {
+		if _, isSecret := obj.(*corev1.Secret); !isSecret {
+			return nil
+		}
+		if env.unwritableTargets[obj.GetName()] || (!dryRun && env.failingWrites[obj.GetName()]) {
 			return fmt.Errorf("secrets %q is forbidden", obj.GetName())
 		}
 		return nil
@@ -110,13 +118,17 @@ func newTestEnv(objects ...client.Object) *testEnv {
 		WithStatusSubresource(&v1beta1.InfisicalDynamicSecretLease{}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-				if err := failUnwritable(obj); err != nil {
+				options := &client.CreateOptions{}
+				options.ApplyOptions(opts)
+				if err := beforeWrite(obj, len(options.DryRun) > 0); err != nil {
 					return err
 				}
 				return c.Create(ctx, obj, opts...)
 			},
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				if err := failUnwritable(obj); err != nil {
+				options := &client.UpdateOptions{}
+				options.ApplyOptions(opts)
+				if err := beforeWrite(obj, len(options.DryRun) > 0); err != nil {
 					return err
 				}
 				return c.Update(ctx, obj, opts...)
@@ -571,10 +583,107 @@ var _ = Describe("SyncLease", func() {
 	})
 
 	Describe("when a target can't be written", func() {
+		It("doesn't create a lease or write the other targets", func() {
+			env := newTestEnv()
+			leaseCRD := env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")})
+			env.unwritableTargets["worker-credentials"] = true
+
+			for range 3 {
+				nextCheckAfter, err := env.handler.SyncLease(env.ctx, env.get(leaseCRD))
+
+				Expect(err).To(MatchError(svc.ErrTargetsNotWritable))
+				Expect(err).To(MatchError(ContainSubstring("unable to write target default/worker-credentials")))
+				// No lease has to be kept alive, so the caller backs off.
+				Expect(nextCheckAfter).To(BeZero())
+			}
+
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(BeZero())
+			// Checking whether a target can be written doesn't store it.
+			Expect(env.secretExists("api-credentials")).To(BeFalse())
+			synced := env.get(leaseCRD)
+			Expect(synced.Status.Lease).To(BeNil())
+			Expect(synced.Status.Error).To(BeTrue())
+			Expect(condition(synced, svc.ConditionLastReconcileStatus).Message).To(ContainSubstring("default/worker-credentials"))
+		})
+
+		It("keeps the lease that is in use instead of creating a new one on every retry", func() {
+			env := newTestEnv()
+			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")}))
+			Expect(env.client.Delete(env.ctx, env.secret("worker-credentials"))).To(Succeed())
+			env.unwritableTargets["worker-credentials"] = true
+
+			for range 3 {
+				nextCheckAfter, err := env.handler.SyncLease(env.ctx, env.get(leaseCRD))
+
+				Expect(err).To(MatchError(svc.ErrTargetsNotWritable))
+				// The lease is checked as on a successful sync, so it is renewed in time.
+				Expect(nextCheckAfter).To(Equal(5 * time.Minute))
+			}
+
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
+			Expect(env.countLeaseRequests("revoke")).To(BeZero())
+			synced := env.get(leaseCRD)
+			Expect(synced.Status.Lease.ID).To(Equal(leaseCRD.Status.Lease.ID))
+			Expect(env.secret("api-credentials").Data).To(Equal(env.credentials(leaseCRD.Status.Lease.ID)))
+		})
+
+		It("renews the lease that is in use when it is close to its expiry", func() {
+			env := newTestEnv()
+			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")}))
+			Expect(env.client.Delete(env.ctx, env.secret("worker-credentials"))).To(Succeed())
+			env.unwritableTargets["worker-credentials"] = true
+			env.updateLeaseStatus(leaseCRD, func(lease *v1beta1.DynamicSecretLeaseStatus) {
+				lease.CreationTimestamp = metav1.NewTime(time.Now().Add(-55 * time.Minute))
+				lease.ExpiresAt = metav1.NewTime(time.Now().Add(5 * time.Minute))
+			})
+
+			synced, err := env.sync(leaseCRD)
+
+			Expect(err).To(MatchError(svc.ErrTargetsNotWritable))
+			Expect(env.countLeaseRequests("renew")).To(Equal(1))
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
+			Expect(synced.Status.Lease.ID).To(Equal(leaseCRD.Status.Lease.ID))
+			Expect(synced.Status.Lease.LastRenewedAt).NotTo(BeNil())
+		})
+
+		It("replaces the lease once the target can be written again", func() {
+			env := newTestEnv(autoReloadDeployment("worker", "worker-credentials"))
+			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")}))
+			Expect(env.client.Delete(env.ctx, env.secret("worker-credentials"))).To(Succeed())
+			env.unwritableTargets["worker-credentials"] = true
+			_, err := env.sync(leaseCRD)
+			Expect(err).To(HaveOccurred())
+			delete(env.unwritableTargets, "worker-credentials")
+
+			synced := env.mustSync(leaseCRD)
+
+			Expect(synced.Status.Lease.ID).NotTo(Equal(leaseCRD.Status.Lease.ID))
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(2))
+			for _, name := range []string{"api-credentials", "worker-credentials"} {
+				Expect(env.secret(name).Data).To(Equal(env.credentials(synced.Status.Lease.ID)))
+			}
+			Expect(env.deployedVersion("worker", "worker-credentials")).To(Equal(env.secret("worker-credentials").Annotations[constants.SECRET_VERSION_ANNOTATION]))
+		})
+
+		It("doesn't create a lease for an immutable target", func() {
+			env := newTestEnv(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: namespace},
+				Immutable:  ptr.To(true),
+			})
+			leaseCRD := env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")})
+
+			_, err := env.sync(leaseCRD)
+
+			Expect(err).To(MatchError(ContainSubstring("unable to write target default/credentials: the secret is immutable")))
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(BeZero())
+		})
+	})
+
+	Describe("when writing a target fails after the lease was created", func() {
 		It("keeps the lease when another target was written, without redeploying workloads", func() {
 			env := newTestEnv(autoReloadDeployment("api", "api-credentials"))
 			leaseCRD := env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")})
-			env.unwritableTargets["worker-credentials"] = true
+			env.failingWrites["worker-credentials"] = true
 
 			synced, err := env.sync(leaseCRD)
 
@@ -598,10 +707,10 @@ var _ = Describe("SyncLease", func() {
 		It("replaces the lease and redeploys workloads once every target can be written", func() {
 			env := newTestEnv(autoReloadDeployment("api", "api-credentials"))
 			leaseCRD := env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")})
-			env.unwritableTargets["worker-credentials"] = true
+			env.failingWrites["worker-credentials"] = true
 			failed, err := env.sync(leaseCRD)
 			Expect(err).To(HaveOccurred())
-			delete(env.unwritableTargets, "worker-credentials")
+			delete(env.failingWrites, "worker-credentials")
 
 			synced := env.mustSync(leaseCRD)
 
@@ -618,8 +727,8 @@ var _ = Describe("SyncLease", func() {
 		It("revokes the lease when no target was written", func() {
 			env := newTestEnv()
 			leaseCRD := env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")})
-			env.unwritableTargets["api-credentials"] = true
-			env.unwritableTargets["worker-credentials"] = true
+			env.failingWrites["api-credentials"] = true
+			env.failingWrites["worker-credentials"] = true
 
 			synced, err := env.sync(leaseCRD)
 
@@ -635,7 +744,7 @@ var _ = Describe("SyncLease", func() {
 			env := newTestEnv()
 			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")}))
 			Expect(env.client.Delete(env.ctx, env.secret("credentials"))).To(Succeed())
-			env.unwritableTargets["credentials"] = true
+			env.failingWrites["credentials"] = true
 
 			synced, err := env.sync(leaseCRD)
 
@@ -649,7 +758,7 @@ var _ = Describe("SyncLease", func() {
 		It("revokes a lease it couldn't revoke before on the next sync", func() {
 			env := newTestEnv()
 			leaseCRD := env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")})
-			env.unwritableTargets["credentials"] = true
+			env.failingWrites["credentials"] = true
 			// A Retry-After this long isn't waited for inside the reconcile.
 			env.infisical.RateLimit("DELETE "+leaseReqPrefix, 1, 60)
 
@@ -660,7 +769,7 @@ var _ = Describe("SyncLease", func() {
 			Expect(failed.Status.Lease.ID).To(Equal(env.leaseIDs()[0]))
 			Expect(failed.Status.Lease.Written).To(BeFalse())
 
-			delete(env.unwritableTargets, "credentials")
+			delete(env.failingWrites, "credentials")
 			synced := env.mustSync(leaseCRD)
 
 			Expect(env.infisical.LeaseExists(failed.Status.Lease.ID)).To(BeFalse())
@@ -684,7 +793,7 @@ var _ = Describe("SyncLease", func() {
 		It("retries revoking an unused lease in the same sync", func() {
 			env := newTestEnv()
 			leaseCRD := env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")})
-			env.unwritableTargets["credentials"] = true
+			env.failingWrites["credentials"] = true
 			env.infisical.RateLimit("DELETE "+leaseReqPrefix, 1, 1)
 
 			synced, err := env.sync(leaseCRD)
@@ -783,6 +892,8 @@ var _ = Describe("SyncLease", func() {
 			"targets[0].name is required"),
 		Entry("target without a namespace", func(spec *v1beta1.InfisicalDynamicSecretLeaseSpec) { spec.Targets[0].Namespace = "" },
 			"targets[0].namespace is required"),
+		Entry("owned target in another namespace", func(spec *v1beta1.InfisicalDynamicSecretLeaseSpec) { spec.Targets[0].Namespace = "other" },
+			`targets[0]: creationPolicy Owner needs the target to be in the namespace of this resource, "default", not "other"`),
 		Entry("duplicate targets", func(spec *v1beta1.InfisicalDynamicSecretLeaseSpec) {
 			spec.Targets = append(spec.Targets, spec.Targets[0])
 		}, `duplicate target "default/credentials"`),

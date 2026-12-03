@@ -267,6 +267,25 @@ var _ = Describe("InfisicalDynamicSecretLease", Ordered, ContinueOnFailure, func
 		Expect(leaseIDs(dynamicSecret)).To(ContainElement(lease.ID))
 	})
 
+	It("should not create a lease while a target can't be written", func() {
+		leasesBefore := leaseIDs(dynamicSecret)
+		unwritable := secretsv1beta1.LeaseTarget{Name: "e2e-lease-blocked-other", Namespace: "e2e-namespace-that-does-not-exist", CreationPolicy: secretsv1beta1.CreationPolicyOrphan}
+		createLease("e2e-lease-blocked", dynamicSecret, secretsv1beta1.LeaseOptions{}, target("e2e-lease-blocked-target"), unwritable)
+
+		Eventually(func(g Gomega) {
+			cond := meta.FindStatusCondition(getLease("e2e-lease-blocked").Status.Conditions, "secrets.infisical.com/LastReconcileStatus")
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(cond.Message).To(ContainSubstring("isn't created until every target can be written"))
+		}).WithTimeout(leaseTimeout).WithPolling(pollInterval).Should(Succeed())
+
+		// The operator keeps retrying, and none of the retries creates a lease or writes the other target.
+		Consistently(func() []string { return leaseIDs(dynamicSecret) }).WithTimeout(20 * time.Second).WithPolling(2 * time.Second).Should(ConsistOf(leasesBefore))
+		Expect(getLease("e2e-lease-blocked").Status.Lease).To(BeNil())
+		err := k.Get(ctx, types.NamespacedName{Name: "e2e-lease-blocked-target", Namespace: testNamespace}, &corev1.Secret{})
+		Expect(k8sErrors.IsNotFound(err)).To(BeTrue())
+	})
+
 	It("should redeploy a workload that consumes a target once the lease is written", func() {
 		const secretName = "e2e-lease-reload-target"
 

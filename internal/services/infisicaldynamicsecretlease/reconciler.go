@@ -95,6 +95,12 @@ func (r *InfisicalDynamicSecretLeaseReconciler) Validate(leaseCRD *v1beta1.Infis
 		if err := util.CheckNamespaceIsolation(leaseCRD.Namespace, target.Namespace, fmt.Sprintf("targets[%d].namespace", i)); err != nil {
 			return err
 		}
+		// Kubernetes doesn't allow an owner in another namespace. Checked here, because
+		// writing the target would only fail after a lease was created for it.
+		if target.CreationPolicy == v1beta1.CreationPolicyOwner && target.Namespace != leaseCRD.Namespace {
+			return fmt.Errorf("targets[%d]: creationPolicy Owner needs the target to be in the namespace of this resource, %q, not %q: use Orphan for a target in another namespace",
+				i, leaseCRD.Namespace, target.Namespace)
+		}
 
 		key := targetName(target).String()
 		if _, exists := targets[key]; exists {
@@ -140,6 +146,10 @@ func (r *InfisicalDynamicSecretLeaseReconciler) InvalidateOnUnauthorized(session
 	r.session.InvalidateOnUnauthorized(session, err)
 }
 
+// ErrTargetsNotWritable is returned when a new lease is needed but isn't created,
+// because a target couldn't be written.
+var ErrTargetsNotWritable = errors.New("it isn't created until every target can be written")
+
 // EnsureLease makes every target hold the credentials of a valid lease. It keeps the
 // current lease when it can, renews it when it is close to its expiry, and replaces it
 // with a new lease otherwise. It returns the version of the credentials the targets
@@ -153,6 +163,15 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 	reason, err := r.replacementReason(ctx, leaseCRD, now)
 	if err != nil {
 		return "", err
+	}
+
+	if reason != "" {
+		// A new lease is only created once every target can be written. Otherwise each
+		// retry would create another lease for as long as a target can't be written.
+		if err := r.checkTargetsWritable(ctx, leaseCRD); err != nil {
+			r.keepLeaseAlive(ctx, restClient, leaseCRD, now)
+			return "", fmt.Errorf("a new lease is needed (%s), but %w: %w", reason, ErrTargetsNotWritable, err)
+		}
 	}
 
 	if reason == "" && renewalDue(leaseCRD.Status.Lease, randomRenewalThresholdPercent(), now) {
@@ -171,6 +190,63 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 
 	r.logger.Info("Replacing the lease", "reason", reason)
 	return r.replaceLease(ctx, restClient, leaseCRD)
+}
+
+// checkTargetsWritable returns an error when a target can't be written, without changing
+// any target. It finds what stays wrong until someone fixes it, such as a namespace that
+// doesn't exist or a missing permission, before a lease is created.
+func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetsWritable(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) error {
+	var errs []error
+	for _, target := range leaseCRD.Spec.Targets {
+		if err := r.checkTargetWritable(ctx, leaseCRD, target); err != nil {
+			errs = append(errs, fmt.Errorf("unable to write target %s: %w", targetName(target), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkTargetWritable asks the API server whether the target Secret can be created or
+// updated, with a dry run that doesn't store anything.
+func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetWritable(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget) error {
+	existing, found, err := r.getTarget(ctx, target)
+	if err != nil {
+		return err
+	}
+
+	if !found {
+		secret, err := r.newTargetSecret(leaseCRD, target, nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		// Some Secret types need keys that only the credentials of a lease provide.
+		secret.Type = corev1.SecretTypeOpaque
+		if err := r.Client.Create(ctx, secret, client.DryRunAll); err != nil {
+			return fmt.Errorf("failed to create secret: %w", err)
+		}
+		return nil
+	}
+
+	if ptr.Deref(existing.Immutable, false) {
+		return errors.New("the secret is immutable")
+	}
+	if err := r.Client.Update(ctx, existing, client.DryRunAll); err != nil {
+		return fmt.Errorf("failed to update secret: %w", err)
+	}
+	return nil
+}
+
+// keepLeaseAlive renews the current lease when it is due, while it can't be replaced
+// because a target can't be written. The targets that hold it keep working credentials
+// this way. It is best effort: the error of the sync is the target that can't be written.
+func (r *InfisicalDynamicSecretLeaseReconciler) keepLeaseAlive(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease, now time.Time) {
+	lease := leaseCRD.Status.Lease
+	if !leaseInUse(lease, now) || !renewalDue(lease, randomRenewalThresholdPercent(), now) {
+		return
+	}
+
+	if err := r.renewLease(ctx, restClient, leaseCRD); err != nil {
+		r.logger.Error(err, "Unable to renew the lease that is kept while a target can't be written", "leaseId", lease.ID)
+	}
 }
 
 // replacementReason returns why the current lease has to be replaced by a new one, or
@@ -451,21 +527,9 @@ func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context,
 	annotations[constants.LEASE_ID_ANNOTATION] = leaseCRD.Status.Lease.ID
 
 	if !found {
-		secret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        target.Name,
-				Namespace:   target.Namespace,
-				Labels:      labels,
-				Annotations: annotations,
-			},
-			Type: target.SecretType,
-			Data: credentials,
-		}
-
-		if target.CreationPolicy == v1beta1.CreationPolicyOwner {
-			if err := ctrl.SetControllerReference(leaseCRD, secret, r.Scheme); err != nil {
-				return fmt.Errorf("failed to set owner reference: %w", err)
-			}
+		secret, err := r.newTargetSecret(leaseCRD, target, labels, annotations, credentials)
+		if err != nil {
+			return err
 		}
 
 		if err := r.Client.Create(ctx, secret); err != nil {
@@ -481,6 +545,27 @@ func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context,
 		return fmt.Errorf("failed to update secret: %w", err)
 	}
 	return nil
+}
+
+// newTargetSecret returns the Secret to create for a target that doesn't exist yet.
+func (r *InfisicalDynamicSecretLeaseReconciler) newTargetSecret(leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget, labels, annotations map[string]string, data map[string][]byte) (*corev1.Secret, error) {
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        target.Name,
+			Namespace:   target.Namespace,
+			Labels:      labels,
+			Annotations: annotations,
+		},
+		Type: target.SecretType,
+		Data: data,
+	}
+
+	if target.CreationPolicy == v1beta1.CreationPolicyOwner {
+		if err := ctrl.SetControllerReference(leaseCRD, secret, r.Scheme); err != nil {
+			return nil, fmt.Errorf("failed to set owner reference: %w", err)
+		}
+	}
+	return secret, nil
 }
 
 // syncTargetMetadata updates the labels and annotations of the targets when the ones

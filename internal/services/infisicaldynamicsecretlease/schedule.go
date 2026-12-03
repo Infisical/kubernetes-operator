@@ -71,3 +71,8 @@ func nextCheck(lease *v1beta1.DynamicSecretLeaseStatus, now time.Time) time.Dura
 	untilExpiry := lease.ExpiresAt.Sub(now)
 	return min(max(untilExpiry*nextCheckPercent/100, minNextCheck), maxNextCheck)
 }
+
+// leaseInUse reports whether targets hold the lease and its credentials still work.
+func leaseInUse(lease *v1beta1.DynamicSecretLeaseStatus, now time.Time) bool {
+	return lease != nil && lease.Written && now.Before(lease.ExpiresAt.Time)
+}

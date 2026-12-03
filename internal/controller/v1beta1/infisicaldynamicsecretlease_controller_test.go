@@ -7,12 +7,14 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -213,6 +215,104 @@ var _ = Describe("InfisicalDynamicSecretLease Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(found).To(BeTrue())
 		Expect(value).To(BeFalse())
+	})
+
+	// interceptedClient returns a client for the reconciler whose calls go through funcs.
+	interceptedClient := func(funcs interceptor.Funcs) client.Client {
+		GinkgoHelper()
+		watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+		Expect(err).NotTo(HaveOccurred())
+		return interceptor.NewClient(watchClient, funcs)
+	}
+
+	addTargetInMissingNamespace := func() {
+		GinkgoHelper()
+		leaseCRD := getLeaseCRD()
+		leaseCRD.Spec.Targets = append(leaseCRD.Spec.Targets, secretsv1beta1.LeaseTarget{
+			Name: targetKey.Name, Namespace: "missing-" + suffix, CreationPolicy: secretsv1beta1.CreationPolicyOrphan,
+		})
+		Expect(k8sClient.Update(ctx, leaseCRD)).To(Succeed())
+	}
+
+	It("doesn't create a lease while a target can't be written", func() {
+		createLeaseCRD(secretsv1beta1.LeaseOptions{})
+		addTargetInMissingNamespace()
+
+		for range 3 {
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: leaseKey})
+			Expect(err).To(MatchError(ContainSubstring("isn't created until every target can be written")))
+		}
+
+		Expect(infisical.CountRequests("POST /api/v1/dynamic-secrets/leases")).To(BeZero())
+		Expect(getLeaseCRD().Status.Lease).To(BeNil())
+		// Checking whether the targets can be written didn't create the one that can.
+		Expect(k8sErrors.IsNotFound(k8sClient.Get(ctx, targetKey, &corev1.Secret{}))).To(BeTrue())
+	})
+
+	It("keeps the lease that is in use and checks it on time while a target can't be written", func() {
+		createLeaseCRD(secretsv1beta1.LeaseOptions{})
+		reconcileLease()
+		leaseID := getLeaseCRD().Status.Lease.ID
+		addTargetInMissingNamespace()
+
+		for range 3 {
+			// No error is returned, so the lease is checked on time instead of after a backoff.
+			result := reconcileLease()
+			Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
+		}
+
+		leaseCRD := getLeaseCRD()
+		Expect(leaseCRD.Status.Lease.ID).To(Equal(leaseID))
+		Expect(leaseCRD.Status.Error).To(BeTrue())
+		Expect(infisical.Leases()).To(HaveLen(1))
+	})
+
+	It("doesn't create a second lease when the cache still holds the resource without its lease", func() {
+		createLeaseCRD(secretsv1beta1.LeaseOptions{})
+		stale := getLeaseCRD()
+		// The reconciler's cached client keeps returning the resource as it was before
+		// the first reconcile recorded a lease on it.
+		reconciler.Client = interceptedClient(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if leaseCRD, ok := obj.(*secretsv1beta1.InfisicalDynamicSecretLease); ok {
+					stale.DeepCopyInto(leaseCRD)
+					return nil
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+
+		reconcileLease()
+		reconcileLease()
+
+		Expect(infisical.Leases()).To(HaveLen(1))
+	})
+
+	It("records the outcome of a sync during which someone else changed the resource", func() {
+		createLeaseCRD(secretsv1beta1.LeaseOptions{})
+		// A GitOps tool, for example, changes the resource after the lease was saved to
+		// the status and before the outcome of the sync is. Listing the workloads to
+		// redeploy is a step in between. The status patches must not fail on the
+		// resource version that changed.
+		changed := false
+		reconciler.Client = interceptedClient(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, isDeployments := list.(*appsv1.DeploymentList); isDeployments && !changed {
+					changed = true
+					leaseCRD := getLeaseCRD()
+					leaseCRD.Labels = map[string]string{"changed-by": "someone-else"}
+					Expect(k8sClient.Update(ctx, leaseCRD)).To(Succeed())
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+
+		reconcileLease()
+
+		leaseCRD := getLeaseCRD()
+		Expect(leaseCRD.Labels).To(HaveKeyWithValue("changed-by", "someone-else"))
+		Expect(leaseCRD.Status.Lease.Written).To(BeTrue())
+		Expect(leaseCRD.Status.Error).To(BeFalse())
 	})
 
 	It("requeues after the Retry-After delay when Infisical rate limits it", func() {

@@ -47,7 +47,8 @@ type InfisicalDynamicSecretLeaseHandler struct {
 
 // SyncLease makes every target hold the credentials of a valid lease, redeploys the
 // workloads that consume them, and records the outcome on the status. It returns how
-// long to wait before the lease is checked again.
+// long to wait before the lease is checked again. With an error, that is only set when a
+// lease in use is kept and has to be checked on time; otherwise the caller backs off.
 func (h *InfisicalDynamicSecretLeaseHandler) SyncLease(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (nextCheckAfter time.Duration, err error) {
 	if leaseCRD == nil {
 		return 0, model.ErrInvalidDynamicSecretLease
@@ -83,6 +84,12 @@ func (h *InfisicalDynamicSecretLeaseHandler) SyncLease(ctx context.Context, leas
 	version, err := h.reconciler.EnsureLease(ctx, restClient, leaseCRD)
 	if err != nil {
 		h.reconciler.InvalidateOnUnauthorized(session, err)
+
+		// The lease that is in use is kept until the targets can be written, so it is
+		// checked as often as on a successful sync, to renew it in time.
+		if now := time.Now(); errors.Is(err, ErrTargetsNotWritable) && leaseInUse(leaseCRD.Status.Lease, now) {
+			return nextCheck(leaseCRD.Status.Lease, now), err
+		}
 		return 0, err
 	}
 

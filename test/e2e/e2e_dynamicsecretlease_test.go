@@ -227,7 +227,12 @@ var _ = Describe("InfisicalDynamicSecretLease", Ordered, ContinueOnFailure, func
 				newLease = getLease("e2e-lease-basic").Status.Lease
 				g.Expect(newLease).NotTo(BeNil())
 				g.Expect(newLease.ID).NotTo(Equal(oldLease.ID))
-				g.Expect(newLease.Written).To(BeTrue())
+				// The lease is recorded before the targets are written, so wait for both of them.
+				for _, name := range []string{"e2e-lease-basic-api", "e2e-lease-basic-worker"} {
+					var secret corev1.Secret
+					g.Expect(k.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, &secret)).To(Succeed())
+					g.Expect(secret.Annotations).To(HaveKeyWithValue("secrets.infisical.com/lease-id", newLease.ID))
+				}
 			}).WithTimeout(6 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
 			expectSynced("e2e-lease-basic")
 

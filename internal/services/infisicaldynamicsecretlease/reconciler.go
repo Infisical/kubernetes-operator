@@ -160,6 +160,11 @@ var ErrTargetsNotWritable = errors.New("it isn't created until every target can 
 func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (string, error) {
 	now := time.Now()
 
+	// Done before anything can end the sync early, so a leftover lease is always cleaned up.
+	if err := r.settleUnwrittenLease(ctx, restClient, leaseCRD); err != nil {
+		return "", err
+	}
+
 	reason, err := r.replacementReason(ctx, leaseCRD, now)
 	if err != nil {
 		return "", err
@@ -169,8 +174,8 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 		// A new lease is only created once every target can be written. Otherwise each
 		// retry would create another lease for as long as a target can't be written.
 		if err := r.checkTargetsWritable(ctx, leaseCRD); err != nil {
-			r.keepLeaseAlive(ctx, restClient, leaseCRD, now)
-			return "", fmt.Errorf("a new lease is needed (%s), but %w: %w", reason, ErrTargetsNotWritable, err)
+			err = fmt.Errorf("a new lease is needed (%s), but %w: %w", reason, ErrTargetsNotWritable, err)
+			return "", errors.Join(err, r.keepLeaseAlive(ctx, restClient, leaseCRD, now))
 		}
 	}
 
@@ -190,6 +195,35 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 
 	r.logger.Info("Replacing the lease", "reason", reason)
 	return r.replaceLease(ctx, restClient, leaseCRD)
+}
+
+// settleUnwrittenLease deals with a lease that is recorded as never written to a target,
+// which a sync that failed or was interrupted leaves behind. Such a lease can't be in
+// use, so it is revoked instead of left to expire. Unless a target does hold it: then the
+// sync was interrupted after it wrote the target and before it recorded that, and the
+// lease is recorded as written.
+func (r *InfisicalDynamicSecretLeaseReconciler) settleUnwrittenLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) error {
+	lease := leaseCRD.Status.Lease
+	if lease == nil || lease.Written {
+		return nil
+	}
+
+	for _, target := range leaseCRD.Spec.Targets {
+		secret, found, err := r.getTarget(ctx, target)
+		if err != nil {
+			return err
+		}
+		if found && secret.Annotations[constants.LEASE_ID_ANNOTATION] == lease.ID {
+			return r.saveStatus(ctx, leaseCRD, func(status *v1beta1.InfisicalDynamicSecretLeaseStatus) {
+				status.Lease.Written = true
+			})
+		}
+	}
+
+	if err := r.RevokeLease(ctx, restClient, leaseCRD); err != nil {
+		return fmt.Errorf("unable to revoke unused lease %s: %w", lease.ID, err)
+	}
+	return nil
 }
 
 // checkTargetsWritable returns an error when a target can't be written, without changing
@@ -213,8 +247,12 @@ func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetWritable(ctx context.
 		return err
 	}
 
+	// The metadata is the one a real write sets, because what the API server and its
+	// admission policies accept can depend on it.
+	labels, annotations := r.targetMetadata(leaseCRD, target, existing, existing.Annotations[constants.LEASE_ID_ANNOTATION], existing.Annotations[constants.SECRET_VERSION_ANNOTATION])
+
 	if !found {
-		secret, err := r.newTargetSecret(leaseCRD, target, nil, nil, nil)
+		secret, err := r.newTargetSecret(leaseCRD, target, labels, annotations, nil)
 		if err != nil {
 			return err
 		}
@@ -229,6 +267,8 @@ func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetWritable(ctx context.
 	if ptr.Deref(existing.Immutable, false) {
 		return errors.New("the secret is immutable")
 	}
+	existing.Labels = labels
+	existing.Annotations = annotations
 	if err := r.Client.Update(ctx, existing, client.DryRunAll); err != nil {
 		return fmt.Errorf("failed to update secret: %w", err)
 	}
@@ -237,16 +277,17 @@ func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetWritable(ctx context.
 
 // keepLeaseAlive renews the current lease when it is due, while it can't be replaced
 // because a target can't be written. The targets that hold it keep working credentials
-// this way. It is best effort: the error of the sync is the target that can't be written.
-func (r *InfisicalDynamicSecretLeaseReconciler) keepLeaseAlive(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease, now time.Time) {
+// this way.
+func (r *InfisicalDynamicSecretLeaseReconciler) keepLeaseAlive(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease, now time.Time) error {
 	lease := leaseCRD.Status.Lease
 	if !leaseInUse(lease, now) || !renewalDue(lease, randomRenewalThresholdPercent(), now) {
-		return
+		return nil
 	}
 
 	if err := r.renewLease(ctx, restClient, leaseCRD); err != nil {
-		r.logger.Error(err, "Unable to renew the lease that is kept while a target can't be written", "leaseId", lease.ID)
+		return fmt.Errorf("unable to renew lease %s, which is kept meanwhile: %w", lease.ID, err)
 	}
+	return nil
 }
 
 // replacementReason returns why the current lease has to be replaced by a new one, or
@@ -255,9 +296,6 @@ func (r *InfisicalDynamicSecretLeaseReconciler) replacementReason(ctx context.Co
 	lease := leaseCRD.Status.Lease
 	if lease == nil {
 		return "no lease has been created yet", nil
-	}
-	if !lease.Written {
-		return "the current lease was never written to a target", nil
 	}
 	if lease.DynamicSecret != leaseCRD.Spec.DynamicSecret {
 		return "spec.dynamicSecret changed", nil
@@ -325,13 +363,6 @@ func (r *InfisicalDynamicSecretLeaseReconciler) renewLease(ctx context.Context, 
 // lease it replaces isn't revoked: it expires at its own TTL, so pods that haven't
 // restarted yet keep working.
 func (r *InfisicalDynamicSecretLeaseReconciler) replaceLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (string, error) {
-	// A lease that never reached a target can't be in use. It is left over from a
-	// reconcile that failed or was interrupted, and is revoked instead of left to expire.
-	if lease := leaseCRD.Status.Lease; lease != nil && !lease.Written {
-		if err := r.RevokeLease(ctx, restClient, leaseCRD); err != nil {
-			return "", fmt.Errorf("unable to revoke unused lease %s: %w", lease.ID, err)
-		}
-	}
 	previous := leaseCRD.Status.DeepCopy()
 
 	credentials, err := r.createLease(ctx, restClient, leaseCRD)
@@ -520,11 +551,7 @@ func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context,
 		return err
 	}
 
-	// When the target doesn't exist yet, existing is zero-valued, so this merges against
-	// nil metadata exactly as a freshly created target should.
-	labels, annotations := kubetarget.ComputeMetadata(leaseCRD, target.Metadata, existing.Annotations, existing.Labels)
-	annotations[constants.SECRET_VERSION_ANNOTATION] = drift.DesiredState{Data: credentials}.Etag()
-	annotations[constants.LEASE_ID_ANNOTATION] = leaseCRD.Status.Lease.ID
+	labels, annotations := r.targetMetadata(leaseCRD, target, existing, leaseCRD.Status.Lease.ID, drift.DesiredState{Data: credentials}.Etag())
 
 	if !found {
 		secret, err := r.newTargetSecret(leaseCRD, target, labels, annotations, credentials)
@@ -545,6 +572,16 @@ func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context,
 		return fmt.Errorf("failed to update secret: %w", err)
 	}
 	return nil
+}
+
+// targetMetadata returns the labels and annotations of a target that holds the given
+// lease and version of its credentials. When the target doesn't exist yet, existing is
+// zero-valued, so this merges against nil metadata exactly as a freshly created target should.
+func (r *InfisicalDynamicSecretLeaseReconciler) targetMetadata(leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget, existing *corev1.Secret, leaseID, version string) (labels, annotations map[string]string) {
+	labels, annotations = kubetarget.ComputeMetadata(leaseCRD, target.Metadata, existing.Annotations, existing.Labels)
+	annotations[constants.SECRET_VERSION_ANNOTATION] = version
+	annotations[constants.LEASE_ID_ANNOTATION] = leaseID
+	return labels, annotations
 }
 
 // newTargetSecret returns the Secret to create for a target that doesn't exist yet.
@@ -585,9 +622,7 @@ func (r *InfisicalDynamicSecretLeaseReconciler) syncTargetMetadata(ctx context.C
 		}
 		version = existing.Annotations[constants.SECRET_VERSION_ANNOTATION]
 
-		labels, annotations := kubetarget.ComputeMetadata(leaseCRD, target.Metadata, existing.Annotations, existing.Labels)
-		annotations[constants.SECRET_VERSION_ANNOTATION] = version
-		annotations[constants.LEASE_ID_ANNOTATION] = existing.Annotations[constants.LEASE_ID_ANNOTATION]
+		labels, annotations := r.targetMetadata(leaseCRD, target, existing, existing.Annotations[constants.LEASE_ID_ANNOTATION], version)
 		if maps.Equal(existing.Labels, labels) && maps.Equal(existing.Annotations, annotations) {
 			continue
 		}

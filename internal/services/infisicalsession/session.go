@@ -279,6 +279,37 @@ func (r *Resolver) ResolveProjectID(restClient *resty.Client, authRef v1beta1.Na
 	return project.ID, nil
 }
 
+// ResolveProjectSlug returns projectSlug when it is set. Otherwise it looks up the slug of
+// the project with projectID, caching the result per InfisicalAuth. The cache is the one
+// ResolveProjectID uses, under a different key.
+func (r *Resolver) ResolveProjectSlug(restClient *resty.Client, authRef v1beta1.NamespacedName, projectID, projectSlug string) (string, error) {
+	if projectSlug != "" {
+		return projectSlug, nil
+	}
+
+	resolvedAuthRef := ResolveAuthRef(authRef)
+	cacheKey := cache.ProjectByIDCacheKey(resolvedAuthRef.Namespace, resolvedAuthRef.Name, projectID)
+	if r.projectIDCache != nil {
+		if cached, ok := r.projectIDCache.Get(cacheKey); ok {
+			return cached, nil
+		}
+	}
+
+	project, err := api.FindProjectByID(restClient, projectID)
+	if err != nil {
+		return "", err
+	}
+	if project.Slug == "" {
+		return "", fmt.Errorf("project with ID %q has no slug", projectID)
+	}
+
+	if r.projectIDCache != nil {
+		r.projectIDCache.Set(cacheKey, project.Slug)
+	}
+
+	return project.Slug, nil
+}
+
 // InvalidateOnUnauthorized drops the session's cached credentials when err reports
 // that they were rejected, so the next reconcile logs in again.
 func (r *Resolver) InvalidateOnUnauthorized(session Session, err error) {

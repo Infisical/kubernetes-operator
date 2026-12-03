@@ -10,6 +10,7 @@ var (
 	ErrInvalidAuthObject             = errors.New("invalid auth object")
 	ErrInvalidStaticSecretObject     = errors.New("invalid static secret object")
 	ErrInvalidStaticSecretPushObject = errors.New("invalid static secret push object")
+	ErrInvalidDynamicSecretLease     = errors.New("invalid dynamic secret lease object")
 	ErrInvalidConnectionObject       = errors.New("invalid connection object")
 )
 

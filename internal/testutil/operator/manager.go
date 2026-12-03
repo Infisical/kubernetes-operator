@@ -134,6 +134,7 @@ defaultInfisicalConnection:
 		"infisicalauths.secrets.infisical.com",
 		"infisicalstaticsecrets.secrets.infisical.com",
 		"infisicalstaticsecretpushes.secrets.infisical.com",
+		"infisicaldynamicsecretleases.secrets.infisical.com",
 	}); err != nil {
 		return nil, fmt.Errorf("wait for CRDs: %w", err)
 	}

@@ -1,0 +1,635 @@
+package infisicaldynamicsecretlease
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/go-resty/resty/v2"
+	corev1 "k8s.io/api/core/v1"
+	k8Errors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/Infisical/infisical/k8-operator/api/v1beta1"
+	"github.com/Infisical/infisical/k8-operator/internal/api"
+	"github.com/Infisical/infisical/k8-operator/internal/constants"
+	"github.com/Infisical/infisical/k8-operator/internal/model"
+	"github.com/Infisical/infisical/k8-operator/internal/services/infisicalsession"
+	"github.com/Infisical/infisical/k8-operator/internal/util"
+	"github.com/Infisical/infisical/k8-operator/internal/util/drift"
+	"github.com/Infisical/infisical/k8-operator/internal/util/kubetarget"
+)
+
+const (
+	// rateLimitRetries is how many times creating or revoking a lease is retried inside
+	// the same reconcile when Infisical rate limits it.
+	rateLimitRetries = 2
+	// maxRateLimitWait is the longest Retry-After delay worth waiting for inside a
+	// reconcile. A longer one fails the reconcile, which is then requeued after the delay.
+	maxRateLimitWait = 30 * time.Second
+	// maxRateLimitJitter spreads out retries of resources that were rate limited together.
+	maxRateLimitJitter = 500 * time.Millisecond
+)
+
+type InfisicalDynamicSecretLeaseReconciler struct {
+	client.Client
+	// targetReader reads the target Secrets straight from the API server. A cached read
+	// can miss a Secret the operator has just written, and a target that seems not to
+	// hold the lease costs a new lease. It also keeps updates of a target from failing
+	// on a conflict with a stale copy.
+	targetReader      client.Reader
+	Scheme            *runtime.Scheme
+	IsNamespaceScoped bool
+	session           *infisicalsession.Resolver
+	logger            logr.Logger
+}
+
+// Validate checks the parts of the spec that the CRD schema can't express.
+func (r *InfisicalDynamicSecretLeaseReconciler) Validate(leaseCRD *v1beta1.InfisicalDynamicSecretLease) error {
+	if leaseCRD == nil {
+		return model.ErrInvalidDynamicSecretLease
+	}
+
+	spec := &leaseCRD.Spec
+
+	dynamicSecret := spec.DynamicSecret
+	if dynamicSecret.ProjectId == "" && dynamicSecret.ProjectSlug == "" {
+		return fmt.Errorf("either dynamicSecret.projectId or dynamicSecret.projectSlug must be set")
+	}
+	if dynamicSecret.ProjectId != "" && dynamicSecret.ProjectSlug != "" {
+		return fmt.Errorf("you declared both dynamicSecret.projectId and dynamicSecret.projectSlug: you should declare only one")
+	}
+	if dynamicSecret.EnvironmentSlug == "" {
+		return fmt.Errorf("dynamicSecret.environmentSlug is required")
+	}
+	if !strings.HasPrefix(dynamicSecret.SecretPath, "/") {
+		return fmt.Errorf("dynamicSecret.secretPath must start with /")
+	}
+	if dynamicSecret.Name == "" {
+		return fmt.Errorf("dynamicSecret.name is required")
+	}
+
+	if len(spec.Targets) == 0 {
+		return fmt.Errorf("at least one target is required")
+	}
+
+	targets := make(map[string]struct{}, len(spec.Targets))
+	for i, target := range spec.Targets {
+		if target.Name == "" {
+			return fmt.Errorf("targets[%d].name is required", i)
+		}
+		if target.Namespace == "" {
+			return fmt.Errorf("targets[%d].namespace is required", i)
+		}
+		if err := util.CheckNamespaceIsolation(leaseCRD.Namespace, target.Namespace, fmt.Sprintf("targets[%d].namespace", i)); err != nil {
+			return err
+		}
+
+		key := targetName(target).String()
+		if _, exists := targets[key]; exists {
+			return fmt.Errorf("duplicate target %q", key)
+		}
+		targets[key] = struct{}{}
+	}
+
+	return nil
+}
+
+// Authenticate logs in through the InfisicalAuth the resource references and records
+// the auth method on the status as soon as the InfisicalAuth is found.
+func (r *InfisicalDynamicSecretLeaseReconciler) Authenticate(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (infisicalsession.Session, error) {
+	infisicalAuth, err := r.session.GetInfisicalAuth(ctx, leaseCRD.Namespace, leaseCRD.Spec.InfisicalAuthRef)
+	if err != nil {
+		return infisicalsession.Session{}, err
+	}
+	setAuthMethodCondition(leaseCRD, string(infisicalAuth.Spec.Method))
+
+	return r.session.Authenticate(ctx, infisicalAuth)
+}
+
+// NewAPIClient returns an Infisical API client for the session whose requests are
+// cancelled when ctx is done. Each client has its own connections, so callers close
+// them when they are done with the client.
+func (r *InfisicalDynamicSecretLeaseReconciler) NewAPIClient(ctx context.Context, session infisicalsession.Session) (*resty.Client, error) {
+	restClient, err := r.session.NewAPIClient(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+
+	restClient.OnBeforeRequest(func(_ *resty.Client, request *resty.Request) error {
+		request.SetContext(ctx)
+		return nil
+	})
+	return restClient, nil
+}
+
+// InvalidateOnUnauthorized drops the session's cached credentials when err reports
+// that they were rejected, so the next reconcile logs in again.
+func (r *InfisicalDynamicSecretLeaseReconciler) InvalidateOnUnauthorized(session infisicalsession.Session, err error) {
+	r.session.InvalidateOnUnauthorized(session, err)
+}
+
+// EnsureLease makes every target hold the credentials of a valid lease. It keeps the
+// current lease when it can, renews it when it is close to its expiry, and replaces it
+// with a new lease otherwise. It returns the version of the credentials the targets
+// hold, which is what workloads are redeployed on.
+//
+// When it returns an error, some targets may not hold a valid lease, so workloads must
+// not be redeployed.
+func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (string, error) {
+	now := time.Now()
+
+	reason, err := r.replacementReason(ctx, leaseCRD, now)
+	if err != nil {
+		return "", err
+	}
+
+	if reason == "" && renewalDue(leaseCRD.Status.Lease, randomRenewalThresholdPercent(), now) {
+		err := r.renewLease(ctx, restClient, leaseCRD)
+		if errors.Is(err, api.ErrLeaseNotRenewable) {
+			r.logger.Info("Infisical refused to renew the lease", "leaseId", leaseCRD.Status.Lease.ID, "error", err.Error())
+			reason = "the lease can no longer be renewed"
+		} else if err != nil {
+			return "", fmt.Errorf("unable to renew lease %s: %w", leaseCRD.Status.Lease.ID, err)
+		}
+	}
+
+	if reason == "" {
+		return r.syncTargetMetadata(ctx, leaseCRD)
+	}
+
+	r.logger.Info("Replacing the lease", "reason", reason)
+	return r.replaceLease(ctx, restClient, leaseCRD)
+}
+
+// replacementReason returns why the current lease has to be replaced by a new one, or
+// an empty string when it can be kept.
+func (r *InfisicalDynamicSecretLeaseReconciler) replacementReason(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, now time.Time) (string, error) {
+	lease := leaseCRD.Status.Lease
+	if lease == nil {
+		return "no lease has been created yet", nil
+	}
+	if !lease.Written {
+		return "the current lease was never written to a target", nil
+	}
+	if lease.DynamicSecret != leaseCRD.Spec.DynamicSecret {
+		return "spec.dynamicSecret changed", nil
+	}
+	if reason := ageReplacementReason(lease, r.maxTTL(leaseCRD), now); reason != "" {
+		return reason, nil
+	}
+
+	// Infisical returns the credentials of a lease only when it is created and the
+	// operator doesn't keep them, so a target that doesn't hold them can only be
+	// written again from a new lease.
+	for _, target := range leaseCRD.Spec.Targets {
+		reason, err := r.targetDriftReason(ctx, target, lease.ID)
+		if err != nil {
+			return "", err
+		}
+		if reason != "" {
+			return fmt.Sprintf("target %s %s", targetName(target), reason), nil
+		}
+	}
+
+	return "", nil
+}
+
+// maxTTL returns the max TTL of the dynamic secret, or 0 when it has none.
+func (r *InfisicalDynamicSecretLeaseReconciler) maxTTL(leaseCRD *v1beta1.InfisicalDynamicSecretLease) time.Duration {
+	maxTTL, err := util.ConvertIntervalToDuration(&leaseCRD.Status.MaxTTL)
+	if err != nil {
+		// Not fatal: without it the lease is renewed until Infisical refuses, and is replaced then.
+		r.logger.Info("Unable to parse the max TTL of the dynamic secret, ignoring it", "maxTTL", leaseCRD.Status.MaxTTL, "error", err.Error())
+		return 0
+	}
+	return maxTTL
+}
+
+// renewLease extends the current lease and records its new expiry on the status.
+func (r *InfisicalDynamicSecretLeaseReconciler) renewLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) error {
+	lease := leaseCRD.Status.Lease
+
+	location, err := r.dynamicSecretLocation(restClient, leaseCRD, lease.DynamicSecret)
+	if err != nil {
+		return err
+	}
+
+	renewed, err := api.RenewDynamicSecretLease(restClient, api.RenewDynamicSecretLeaseRequest{
+		DynamicSecretLocation: location,
+		LeaseID:               lease.ID,
+		TTL:                   leaseCRD.Spec.LeaseOptions.TTL,
+	})
+	if err != nil {
+		return err
+	}
+
+	r.logger.Info("Renewed the lease", "leaseId", lease.ID, "expiresAt", renewed.ExpireAt)
+
+	// The context may have ended while Infisical renewed the lease. The new expiry is
+	// still recorded, so the next reconcile doesn't take the lease for an expired one.
+	return r.saveStatus(context.WithoutCancel(ctx), leaseCRD, func(status *v1beta1.InfisicalDynamicSecretLeaseStatus) {
+		status.Lease.ExpiresAt = metav1.NewTime(renewed.ExpireAt)
+		status.Lease.LastRenewedAt = ptr.To(metav1.Now())
+	})
+}
+
+// replaceLease creates a new lease and writes its credentials to every target. The
+// lease it replaces isn't revoked: it expires at its own TTL, so pods that haven't
+// restarted yet keep working.
+func (r *InfisicalDynamicSecretLeaseReconciler) replaceLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (string, error) {
+	// A lease that never reached a target can't be in use. It is left over from a
+	// reconcile that failed or was interrupted, and is revoked instead of left to expire.
+	if lease := leaseCRD.Status.Lease; lease != nil && !lease.Written {
+		if err := r.RevokeLease(ctx, restClient, leaseCRD); err != nil {
+			return "", fmt.Errorf("unable to revoke unused lease %s: %w", lease.ID, err)
+		}
+	}
+	previous := leaseCRD.Status.DeepCopy()
+
+	credentials, err := r.createLease(ctx, restClient, leaseCRD)
+	if err == nil {
+		var written int
+		written, err = r.writeTargets(ctx, leaseCRD, credentials)
+		if written > 0 {
+			// The lease is kept even when some targets failed: the targets that were written
+			// would otherwise hold revoked credentials. The next reconcile replaces it.
+			return drift.DesiredState{Data: credentials}.Etag(), err
+		}
+	}
+
+	return "", errors.Join(err, r.discardUnusedLease(ctx, restClient, leaseCRD, previous))
+}
+
+// discardUnusedLease revokes the lease replaceLease created when no target holds it, and
+// makes the lease it was meant to replace the current one again. When the revocation
+// fails, the new lease stays on the status as never written, so the next reconcile
+// revokes it.
+func (r *InfisicalDynamicSecretLeaseReconciler) discardUnusedLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease, previous *v1beta1.InfisicalDynamicSecretLeaseStatus) error {
+	lease := leaseCRD.Status.Lease
+	if lease == nil || lease.Written {
+		// Creating the lease failed, so there is nothing to discard.
+		return nil
+	}
+
+	if err := r.RevokeLease(ctx, restClient, leaseCRD); err != nil {
+		return fmt.Errorf("unable to revoke unused lease %s: %w", lease.ID, err)
+	}
+
+	return r.saveStatus(context.WithoutCancel(ctx), leaseCRD, func(status *v1beta1.InfisicalDynamicSecretLeaseStatus) {
+		status.Lease = previous.Lease
+		status.DynamicSecretID = previous.DynamicSecretID
+		status.MaxTTL = previous.MaxTTL
+	})
+}
+
+// createLease creates a lease of spec.dynamicSecret, records it on the status as not yet
+// written to a target, and returns its credentials. The lease is recorded before
+// anything else is done with it, so a reconcile that fails or is interrupted later
+// can't lose track of it. It can return an error after the lease was created.
+func (r *InfisicalDynamicSecretLeaseReconciler) createLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (map[string][]byte, error) {
+	dynamicSecret := leaseCRD.Spec.DynamicSecret
+
+	location, err := r.dynamicSecretLocation(restClient, leaseCRD, dynamicSecret)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create lease: %w", err)
+	}
+
+	var created api.CreateDynamicSecretLeaseResponse
+	err = retryOnRateLimit(ctx, func() error {
+		var err error
+		created, err = api.CreateDynamicSecretLease(restClient, api.CreateDynamicSecretLeaseRequest{
+			DynamicSecretLocation: location,
+			DynamicSecretName:     dynamicSecret.Name,
+			TTL:                   leaseCRD.Spec.LeaseOptions.TTL,
+		})
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unable to create lease: %w", err)
+	}
+
+	r.logger.Info("Created a lease", "leaseId", created.Lease.ID, "expiresAt", created.Lease.ExpireAt)
+
+	// The lease exists in Infisical now, so it is recorded even when ctx has ended.
+	err = r.saveStatus(context.WithoutCancel(ctx), leaseCRD, func(status *v1beta1.InfisicalDynamicSecretLeaseStatus) {
+		status.Lease = &v1beta1.DynamicSecretLeaseStatus{
+			ID:                created.Lease.ID,
+			Version:           created.Lease.Version,
+			CreationTimestamp: metav1.NewTime(created.Lease.CreatedAt),
+			ExpiresAt:         metav1.NewTime(created.Lease.ExpireAt),
+			DynamicSecret:     dynamicSecret,
+		}
+		status.DynamicSecretID = created.DynamicSecret.ID
+		status.MaxTTL = created.DynamicSecret.MaxTTL
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return credentialsToSecretData(created.Data)
+}
+
+// RevokeLease revokes the lease on the status, so its credentials stop working, and
+// removes it from the status. A lease that no longer exists in Infisical counts as revoked.
+func (r *InfisicalDynamicSecretLeaseReconciler) RevokeLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) error {
+	lease := leaseCRD.Status.Lease
+	if lease == nil {
+		return nil
+	}
+
+	// The lease is revoked where it was created, which isn't spec.dynamicSecret anymore
+	// when the spec changed since.
+	location, err := r.dynamicSecretLocation(restClient, leaseCRD, lease.DynamicSecret)
+	if err != nil {
+		return err
+	}
+
+	err = retryOnRateLimit(ctx, func() error {
+		return api.RevokeDynamicSecretLease(restClient, api.RevokeDynamicSecretLeaseRequest{
+			DynamicSecretLocation: location,
+			LeaseID:               lease.ID,
+		})
+	})
+	if err != nil && !errors.Is(err, api.ErrNotFound) {
+		return err
+	}
+
+	r.logger.Info("Revoked the lease", "leaseId", lease.ID)
+
+	return r.saveStatus(context.WithoutCancel(ctx), leaseCRD, func(status *v1beta1.InfisicalDynamicSecretLeaseStatus) {
+		status.Lease = nil
+	})
+}
+
+// dynamicSecretLocation returns where a dynamic secret is in Infisical. The lease API
+// takes the slug of the project, so a project ID is resolved to its slug.
+func (r *InfisicalDynamicSecretLeaseReconciler) dynamicSecretLocation(restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease, dynamicSecret v1beta1.DynamicSecretReference) (api.DynamicSecretLocation, error) {
+	projectSlug, err := r.session.ResolveProjectSlug(restClient, leaseCRD.Spec.InfisicalAuthRef, dynamicSecret.ProjectId, dynamicSecret.ProjectSlug)
+	if err != nil {
+		return api.DynamicSecretLocation{}, fmt.Errorf("unable to resolve the project slug: %w", err)
+	}
+
+	return api.DynamicSecretLocation{
+		ProjectSlug:     projectSlug,
+		EnvironmentSlug: dynamicSecret.EnvironmentSlug,
+		SecretPath:      dynamicSecret.SecretPath,
+	}, nil
+}
+
+// saveStatus applies mutate to the status and persists that change right away. Other
+// status changes made during the reconcile, such as conditions, are persisted at its end.
+func (r *InfisicalDynamicSecretLeaseReconciler) saveStatus(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, mutate func(status *v1beta1.InfisicalDynamicSecretLeaseStatus)) error {
+	original := leaseCRD.DeepCopy()
+	mutate(&leaseCRD.Status)
+
+	// A patch replaces the object it is given with the stored resource, which would drop
+	// the status changes that aren't persisted yet, so a copy is patched. The resource
+	// version is taken over, so later updates of the resource don't conflict.
+	saved := leaseCRD.DeepCopy()
+	if err := r.patchStatus(ctx, saved, original); err != nil {
+		return err
+	}
+	leaseCRD.ResourceVersion = saved.ResourceVersion
+	return nil
+}
+
+// writeTargets writes the credentials of the current lease to every target and returns
+// how many targets were written. It carries on after a target fails, so that one target
+// that can't be written doesn't keep the others on the lease that is being replaced.
+func (r *InfisicalDynamicSecretLeaseReconciler) writeTargets(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, credentials map[string][]byte) (int, error) {
+	var errs []error
+	written := 0
+
+	for _, target := range leaseCRD.Spec.Targets {
+		if err := r.writeTarget(ctx, leaseCRD, target, credentials); err != nil {
+			errs = append(errs, fmt.Errorf("unable to write target %s: %w", targetName(target), err))
+			continue
+		}
+		written++
+
+		if !leaseCRD.Status.Lease.Written {
+			// Recorded as soon as one target holds the lease, so a reconcile that is
+			// interrupted after this point doesn't revoke a lease that is in use. When it
+			// can't be saved now, it is saved with the rest of the status at the end of
+			// the reconcile.
+			err := r.saveStatus(context.WithoutCancel(ctx), leaseCRD, func(status *v1beta1.InfisicalDynamicSecretLeaseStatus) {
+				status.Lease.Written = true
+			})
+			if err != nil {
+				r.logger.Error(err, "Unable to record that the lease was written to a target", "leaseId", leaseCRD.Status.Lease.ID)
+			}
+		}
+	}
+
+	return written, errors.Join(errs...)
+}
+
+// writeTarget creates or updates a target Secret so it holds the credentials of the
+// current lease.
+func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget, credentials map[string][]byte) error {
+	existing, found, err := r.getTarget(ctx, target)
+	if err != nil {
+		return err
+	}
+
+	// When the target doesn't exist yet, existing is zero-valued, so this merges against
+	// nil metadata exactly as a freshly created target should.
+	labels, annotations := kubetarget.ComputeMetadata(leaseCRD, target.Metadata, existing.Annotations, existing.Labels)
+	annotations[constants.SECRET_VERSION_ANNOTATION] = drift.DesiredState{Data: credentials}.Etag()
+	annotations[constants.LEASE_ID_ANNOTATION] = leaseCRD.Status.Lease.ID
+
+	if !found {
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        target.Name,
+				Namespace:   target.Namespace,
+				Labels:      labels,
+				Annotations: annotations,
+			},
+			Type: target.SecretType,
+			Data: credentials,
+		}
+
+		if target.CreationPolicy == v1beta1.CreationPolicyOwner {
+			if err := ctrl.SetControllerReference(leaseCRD, secret, r.Scheme); err != nil {
+				return fmt.Errorf("failed to set owner reference: %w", err)
+			}
+		}
+
+		if err := r.Client.Create(ctx, secret); err != nil {
+			return fmt.Errorf("failed to create secret: %w", err)
+		}
+		return nil
+	}
+
+	existing.Labels = labels
+	existing.Annotations = annotations
+	existing.Data = credentials
+	if err := r.Client.Update(ctx, existing); err != nil {
+		return fmt.Errorf("failed to update secret: %w", err)
+	}
+	return nil
+}
+
+// syncTargetMetadata updates the labels and annotations of the targets when the ones
+// they should have changed, without touching their data, and returns the version of the
+// credentials the targets hold. It is only called when every target holds the current lease.
+func (r *InfisicalDynamicSecretLeaseReconciler) syncTargetMetadata(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (string, error) {
+	version := ""
+
+	for _, target := range leaseCRD.Spec.Targets {
+		existing, found, err := r.getTarget(ctx, target)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			// Deleted since it was checked. The next reconcile replaces the lease.
+			return "", fmt.Errorf("target %s is missing", targetName(target))
+		}
+		version = existing.Annotations[constants.SECRET_VERSION_ANNOTATION]
+
+		labels, annotations := kubetarget.ComputeMetadata(leaseCRD, target.Metadata, existing.Annotations, existing.Labels)
+		annotations[constants.SECRET_VERSION_ANNOTATION] = version
+		annotations[constants.LEASE_ID_ANNOTATION] = existing.Annotations[constants.LEASE_ID_ANNOTATION]
+		if maps.Equal(existing.Labels, labels) && maps.Equal(existing.Annotations, annotations) {
+			continue
+		}
+
+		existing.Labels = labels
+		existing.Annotations = annotations
+		if err := r.Client.Update(ctx, existing); err != nil {
+			return "", fmt.Errorf("failed to update the metadata of target %s: %w", targetName(target), err)
+		}
+	}
+
+	return version, nil
+}
+
+// targetDriftReason returns why a target doesn't hold the credentials of the lease, or
+// an empty string when it does. The annotations the operator sets on a target tell: one
+// names the lease the target was written from, the other is the etag of the data that
+// was written, as on the targets of an InfisicalStaticSecret.
+func (r *InfisicalDynamicSecretLeaseReconciler) targetDriftReason(ctx context.Context, target v1beta1.LeaseTarget, leaseID string) (string, error) {
+	secret, found, err := r.getTarget(ctx, target)
+	if err != nil {
+		return "", err
+	}
+
+	switch {
+	case !found:
+		return "is missing", nil
+	case secret.Annotations[constants.LEASE_ID_ANNOTATION] != leaseID:
+		return "doesn't hold the current lease", nil
+	case secret.Annotations[constants.SECRET_VERSION_ANNOTATION] != (drift.DesiredState{Data: secret.Data}).Etag():
+		return "was edited outside the operator", nil
+	default:
+		return "", nil
+	}
+}
+
+// getTarget reads a target Secret. When the Secret doesn't exist, it returns a
+// zero-valued Secret and false.
+func (r *InfisicalDynamicSecretLeaseReconciler) getTarget(ctx context.Context, target v1beta1.LeaseTarget) (*corev1.Secret, bool, error) {
+	name := targetName(target)
+
+	secret := &corev1.Secret{}
+	err := r.targetReader.Get(ctx, name, secret)
+	if err == nil {
+		return secret, true, nil
+	}
+	if k8Errors.IsNotFound(err) {
+		return secret, false, nil
+	}
+	if util.IsNamespaceScopedError(err, r.IsNamespaceScoped) {
+		return nil, false, model.NewNamespaceScopedError(err, fmt.Sprintf("Secret %s", name))
+	}
+	return nil, false, fmt.Errorf("failed to get target %s: %w", name, err)
+}
+
+// ReloadWorkloads redeploys the workloads that opted into auto-reload and consume a
+// target but don't run on the given version of its credentials yet. It returns how many
+// workloads were redeployed.
+//
+// It runs on every reconcile and not only after a new lease was written, so a redeploy
+// that failed, or was skipped because a target couldn't be written, still happens later.
+func (r *InfisicalDynamicSecretLeaseReconciler) ReloadWorkloads(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, version string) (int, error) {
+	if version == "" {
+		return 0, nil
+	}
+
+	var errs []error
+	totalRedeployed := 0
+
+	for _, target := range leaseCRD.Spec.Targets {
+		ref := kubetarget.Ref{Kind: v1beta1.SecretTargetKindSecret, Namespace: target.Namespace, Name: target.Name}
+
+		_, redeployed, err := kubetarget.PropagateToWorkloads(ctx, r.Client, ref, version)
+		totalRedeployed += redeployed
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to reconcile dependent resources of target %s: %w", targetName(target), err))
+		}
+	}
+
+	return totalRedeployed, errors.Join(errs...)
+}
+
+func targetName(target v1beta1.LeaseTarget) types.NamespacedName {
+	return types.NamespacedName{Namespace: target.Namespace, Name: target.Name}
+}
+
+// credentialsToSecretData converts the credentials of a lease to the data of a Secret.
+// Values that aren't strings, such as a port number, are written as JSON.
+func credentialsToSecretData(credentials map[string]any) (map[string][]byte, error) {
+	data := make(map[string][]byte, len(credentials))
+	for key, value := range credentials {
+		if text, ok := value.(string); ok {
+			data[key] = []byte(text)
+			continue
+		}
+
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, fmt.Errorf("unable to convert the value of %q in the lease credentials: %w", key, err)
+		}
+		data[key] = encoded
+	}
+	return data, nil
+}
+
+// retryOnRateLimit calls fn again when Infisical rate limits it, after the delay
+// Infisical asks for. Rescheduling the reconcile isn't enough for these calls: a lease
+// that was just created has to be revoked in the same reconcile when it can't be used.
+func retryOnRateLimit(ctx context.Context, fn func() error) error {
+	for retry := 0; ; retry++ {
+		err := fn()
+
+		var rateLimitErr *api.TooManyRequestsError
+		if !errors.As(err, &rateLimitErr) || retry == rateLimitRetries {
+			return err
+		}
+
+		wait := time.Duration(rateLimitErr.RetryAfter) * time.Second
+		if wait > maxRateLimitWait {
+			return err
+		}
+		wait += time.Duration(rand.Int64N(int64(maxRateLimitJitter)))
+
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}

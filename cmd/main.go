@@ -383,7 +383,7 @@ func main() {
 		BaseLogger:              ctrl.Log,
 		IsNamespaceScoped:       isNamespaceScoped,
 		AuthResolver:            authStrategyResolver,
-		ProjectCache:            projectIDCache,
+		ProjectIDCache:          projectIDCache,
 		MaxConcurrentReconciles: maxConcurrency,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "InfisicalDynamicSecretLease")

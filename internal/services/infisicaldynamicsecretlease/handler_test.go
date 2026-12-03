@@ -149,11 +149,11 @@ func newTestEnv(objects ...client.Object) *testEnv {
 		v1beta1.UniversalAuth: fakeAuthStrategy{},
 	})
 
-	projectCache, err := cache.NewResourceCache[string](time.Minute)
+	projectIDCache, err := cache.NewResourceCache[string](time.Minute)
 	Expect(err).NotTo(HaveOccurred())
-	DeferCleanup(projectCache.Cleanup)
+	DeferCleanup(projectIDCache.Cleanup)
 
-	env.handler = svc.NewInfisicalDynamicSecretLeaseHandler(env.client, env.client, scheme, false, resolver, projectCache, logr.Discard())
+	env.handler = svc.NewInfisicalDynamicSecretLeaseHandler(env.client, env.client, scheme, false, resolver, projectIDCache, logr.Discard())
 	return env
 }
 
@@ -203,7 +203,26 @@ func (e *testEnv) mustSync(leaseCRD *v1beta1.InfisicalDynamicSecretLease) *v1bet
 	return synced
 }
 
-// updateLeaseStatus changes the lease on the stored status, to move it in time.
+// ageLease moves the stored lease in time: it was created age ago and expires in untilExpiry.
+func (e *testEnv) ageLease(leaseCRD *v1beta1.InfisicalDynamicSecretLease, age, untilExpiry time.Duration) {
+	e.updateLeaseStatus(leaseCRD, func(lease *v1beta1.DynamicSecretLeaseStatus) {
+		lease.CreationTimestamp = metav1.NewTime(time.Now().Add(-age))
+		lease.ExpiresAt = metav1.NewTime(time.Now().Add(untilExpiry))
+	})
+}
+
+// syncThenBlockWorkerTarget syncs a lease to the targets api-credentials and
+// worker-credentials, then deletes the second one and makes it unwritable, so the lease
+// has to be replaced but can't be.
+func (e *testEnv) syncThenBlockWorkerTarget() *v1beta1.InfisicalDynamicSecretLease {
+	GinkgoHelper()
+	leaseCRD := e.mustSync(e.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")}))
+	Expect(e.client.Delete(e.ctx, e.secret("worker-credentials"))).To(Succeed())
+	e.unwritableTargets["worker-credentials"] = true
+	return leaseCRD
+}
+
+// updateLeaseStatus changes the lease on the stored status.
 func (e *testEnv) updateLeaseStatus(leaseCRD *v1beta1.InfisicalDynamicSecretLease, mutate func(*v1beta1.DynamicSecretLeaseStatus)) {
 	latest := e.get(leaseCRD)
 	mutate(latest.Status.Lease)
@@ -371,9 +390,8 @@ var _ = Describe("SyncLease", func() {
 
 	Describe("renewing", func() {
 		// closeToExpiry moves the lease to ten minutes before the end of its hour.
-		closeToExpiry := func(lease *v1beta1.DynamicSecretLeaseStatus) {
-			lease.CreationTimestamp = metav1.NewTime(time.Now().Add(-50 * time.Minute))
-			lease.ExpiresAt = metav1.NewTime(time.Now().Add(10 * time.Minute))
+		closeToExpiry := func(env *testEnv, leaseCRD *v1beta1.InfisicalDynamicSecretLease) {
+			env.ageLease(leaseCRD, 50*time.Minute, 10*time.Minute)
 		}
 
 		It("renews the lease when it is close to its expiry, without touching the targets", func() {
@@ -381,7 +399,7 @@ var _ = Describe("SyncLease", func() {
 			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")}))
 			before := env.secret("credentials")
 			deployedBefore := env.deployedVersion("app", "credentials")
-			env.updateLeaseStatus(leaseCRD, closeToExpiry)
+			closeToExpiry(env, leaseCRD)
 
 			synced := env.mustSync(leaseCRD)
 
@@ -402,10 +420,7 @@ var _ = Describe("SyncLease", func() {
 		It("doesn't renew a lease that still has most of its lifetime left", func() {
 			env := newTestEnv()
 			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")}))
-			env.updateLeaseStatus(leaseCRD, func(lease *v1beta1.DynamicSecretLeaseStatus) {
-				lease.CreationTimestamp = metav1.NewTime(time.Now().Add(-30 * time.Minute))
-				lease.ExpiresAt = metav1.NewTime(time.Now().Add(30 * time.Minute))
-			})
+			env.ageLease(leaseCRD, 30*time.Minute, 30*time.Minute)
 
 			env.mustSync(leaseCRD)
 
@@ -420,10 +435,7 @@ var _ = Describe("SyncLease", func() {
 			leaseCRD = env.mustSync(leaseCRD)
 			Expect(leaseCRD.Status.Lease.ExpiresAt.Sub(leaseCRD.Status.Lease.CreationTimestamp.Time)).To(Equal(30 * time.Minute))
 			expiryBefore := env.infisical.Leases()[0].ExpireAt
-			env.updateLeaseStatus(leaseCRD, func(lease *v1beta1.DynamicSecretLeaseStatus) {
-				lease.CreationTimestamp = metav1.NewTime(time.Now().Add(-28 * time.Minute))
-				lease.ExpiresAt = metav1.NewTime(time.Now().Add(2 * time.Minute))
-			})
+			env.ageLease(leaseCRD, 28*time.Minute, 2*time.Minute)
 
 			env.mustSync(leaseCRD)
 
@@ -433,7 +445,7 @@ var _ = Describe("SyncLease", func() {
 		It("replaces the lease when Infisical refuses to renew it", func() {
 			env := newTestEnv(autoReloadDeployment("app", "credentials"))
 			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")}))
-			env.updateLeaseStatus(leaseCRD, closeToExpiry)
+			closeToExpiry(env, leaseCRD)
 			// Infisical removes a lease when it revokes it at its expiry.
 			env.infisical.ExpireLease(leaseCRD.Status.Lease.ID)
 
@@ -448,7 +460,7 @@ var _ = Describe("SyncLease", func() {
 		It("fails without replacing the lease when the renewal fails for another reason", func() {
 			env := newTestEnv()
 			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")}))
-			env.updateLeaseStatus(leaseCRD, closeToExpiry)
+			closeToExpiry(env, leaseCRD)
 			// A Retry-After this long isn't waited for inside the reconcile.
 			env.infisical.RateLimit("POST "+leaseReqPrefix, 1, 60)
 
@@ -556,16 +568,10 @@ var _ = Describe("SyncLease", func() {
 			Expect(leaseCRD.Status.MaxTTL).To(Equal("10h"))
 
 			// With more than 40% of the max TTL left, the lease is kept.
-			env.updateLeaseStatus(leaseCRD, func(lease *v1beta1.DynamicSecretLeaseStatus) {
-				lease.CreationTimestamp = metav1.NewTime(time.Now().Add(-5 * time.Hour))
-				lease.ExpiresAt = metav1.NewTime(time.Now().Add(time.Hour))
-			})
+			env.ageLease(leaseCRD, 5*time.Hour, time.Hour)
 			Expect(env.mustSync(leaseCRD).Status.Lease.ID).To(Equal(leaseCRD.Status.Lease.ID))
 
-			env.updateLeaseStatus(leaseCRD, func(lease *v1beta1.DynamicSecretLeaseStatus) {
-				lease.CreationTimestamp = metav1.NewTime(time.Now().Add(-7 * time.Hour))
-				lease.ExpiresAt = metav1.NewTime(time.Now().Add(time.Hour))
-			})
+			env.ageLease(leaseCRD, 7*time.Hour, time.Hour)
 			expectReplaced(env, leaseCRD, "credentials")
 		})
 
@@ -614,9 +620,7 @@ var _ = Describe("SyncLease", func() {
 
 		It("keeps the lease that is in use instead of creating a new one on every retry", func() {
 			env := newTestEnv()
-			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")}))
-			Expect(env.client.Delete(env.ctx, env.secret("worker-credentials"))).To(Succeed())
-			env.unwritableTargets["worker-credentials"] = true
+			leaseCRD := env.syncThenBlockWorkerTarget()
 
 			for range 3 {
 				nextCheckAfter, err := env.handler.SyncLease(env.ctx, env.get(leaseCRD))
@@ -635,13 +639,8 @@ var _ = Describe("SyncLease", func() {
 
 		It("renews the lease that is in use when it is close to its expiry", func() {
 			env := newTestEnv()
-			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")}))
-			Expect(env.client.Delete(env.ctx, env.secret("worker-credentials"))).To(Succeed())
-			env.unwritableTargets["worker-credentials"] = true
-			env.updateLeaseStatus(leaseCRD, func(lease *v1beta1.DynamicSecretLeaseStatus) {
-				lease.CreationTimestamp = metav1.NewTime(time.Now().Add(-55 * time.Minute))
-				lease.ExpiresAt = metav1.NewTime(time.Now().Add(5 * time.Minute))
-			})
+			leaseCRD := env.syncThenBlockWorkerTarget()
+			env.ageLease(leaseCRD, 55*time.Minute, 5*time.Minute)
 
 			synced, err := env.sync(leaseCRD)
 
@@ -654,9 +653,7 @@ var _ = Describe("SyncLease", func() {
 
 		It("replaces the lease once the target can be written again", func() {
 			env := newTestEnv(autoReloadDeployment("worker", "worker-credentials"))
-			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")}))
-			Expect(env.client.Delete(env.ctx, env.secret("worker-credentials"))).To(Succeed())
-			env.unwritableTargets["worker-credentials"] = true
+			leaseCRD := env.syncThenBlockWorkerTarget()
 			_, err := env.sync(leaseCRD)
 			Expect(err).To(HaveOccurred())
 			delete(env.unwritableTargets, "worker-credentials")
@@ -686,13 +683,8 @@ var _ = Describe("SyncLease", func() {
 
 		It("reports a renewal of the kept lease that fails", func() {
 			env := newTestEnv()
-			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")}))
-			Expect(env.client.Delete(env.ctx, env.secret("worker-credentials"))).To(Succeed())
-			env.unwritableTargets["worker-credentials"] = true
-			env.updateLeaseStatus(leaseCRD, func(lease *v1beta1.DynamicSecretLeaseStatus) {
-				lease.CreationTimestamp = metav1.NewTime(time.Now().Add(-55 * time.Minute))
-				lease.ExpiresAt = metav1.NewTime(time.Now().Add(5 * time.Minute))
-			})
+			leaseCRD := env.syncThenBlockWorkerTarget()
+			env.ageLease(leaseCRD, 55*time.Minute, 5*time.Minute)
 			env.infisical.RateLimit("POST "+leaseReqPrefix, 1, 60)
 
 			_, err := env.sync(leaseCRD)

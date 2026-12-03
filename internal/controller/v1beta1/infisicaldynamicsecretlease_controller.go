@@ -50,8 +50,8 @@ type InfisicalDynamicSecretLeaseReconciler struct {
 	Scheme            *runtime.Scheme
 	IsNamespaceScoped bool
 	AuthResolver      *auth.AuthStrategyResolver
-	// ProjectCache caches project lookups. It is the cache the other v1beta1 controllers use.
-	ProjectCache *cache.ResourceCache[string]
+	// ProjectIDCache caches project lookups. It is the cache the other v1beta1 controllers use.
+	ProjectIDCache *cache.ResourceCache[string]
 	// MaxConcurrentReconciles is the number of InfisicalDynamicSecretLeases reconciled in parallel.
 	// The workqueue guarantees a single resource is never reconciled by two workers at once.
 	MaxConcurrentReconciles int
@@ -101,7 +101,7 @@ func (r *InfisicalDynamicSecretLeaseReconciler) Reconcile(ctx context.Context, r
 		return ctrl.Result{}, fmt.Errorf("unable to fetch Infisical Dynamic Secret Lease CRD from cluster: %w", err)
 	}
 
-	leaseHandler := infisicaldynamicsecretlease.NewInfisicalDynamicSecretLeaseHandler(r.Client, r.APIReader, r.Scheme, r.IsNamespaceScoped, r.AuthResolver, r.ProjectCache, logger)
+	leaseHandler := infisicaldynamicsecretlease.NewInfisicalDynamicSecretLeaseHandler(r.Client, r.APIReader, r.Scheme, r.IsNamespaceScoped, r.AuthResolver, r.ProjectIDCache, logger)
 
 	if !leaseCRD.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, logger, leaseHandler, &leaseCRD)
@@ -109,7 +109,7 @@ func (r *InfisicalDynamicSecretLeaseReconciler) Reconcile(ctx context.Context, r
 
 	// The finalizer is only needed to revoke the lease, so it follows the revocation policy.
 	wantsFinalizer := leaseCRD.Spec.LeaseOptions.GetRevocationPolicy() == secretsv1beta1.LeaseRevocationPolicyRevoke
-	if err := r.setFinalizer(ctx, &leaseCRD, wantsFinalizer); err != nil {
+	if err := setFinalizer(ctx, r.Client, &leaseCRD, constants.INFISICAL_DYNAMIC_SECRET_LEASE_FINALIZER_NAME, wantsFinalizer); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -175,32 +175,12 @@ func (r *InfisicalDynamicSecretLeaseReconciler) reconcileDelete(
 		}
 	}
 
-	if err := r.setFinalizer(ctx, leaseCRD, false); err != nil {
+	if err := setFinalizer(ctx, r.Client, leaseCRD, constants.INFISICAL_DYNAMIC_SECRET_LEASE_FINALIZER_NAME, false); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	logger.Info("Removed finalizer from Dynamic Secret Lease CRD")
 	return ctrl.Result{}, nil
-}
-
-// setFinalizer adds or removes the finalizer. The patch carries the resource version,
-// so it fails on a conflict instead of overwriting finalizers set by someone else.
-func (r *InfisicalDynamicSecretLeaseReconciler) setFinalizer(ctx context.Context, leaseCRD *secretsv1beta1.InfisicalDynamicSecretLease, present bool) error {
-	if controllerutil.ContainsFinalizer(leaseCRD, constants.INFISICAL_DYNAMIC_SECRET_LEASE_FINALIZER_NAME) == present {
-		return nil
-	}
-
-	original := leaseCRD.DeepCopy()
-	if present {
-		controllerutil.AddFinalizer(leaseCRD, constants.INFISICAL_DYNAMIC_SECRET_LEASE_FINALIZER_NAME)
-	} else {
-		controllerutil.RemoveFinalizer(leaseCRD, constants.INFISICAL_DYNAMIC_SECRET_LEASE_FINALIZER_NAME)
-	}
-
-	if err := r.Patch(ctx, leaseCRD, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
-		return fmt.Errorf("unable to update finalizers: %w", err)
-	}
-	return nil
 }
 
 func (r *InfisicalDynamicSecretLeaseReconciler) SetupWithManager(mgr ctrl.Manager) error {

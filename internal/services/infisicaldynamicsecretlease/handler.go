@@ -18,7 +18,7 @@ import (
 )
 
 // NewInfisicalDynamicSecretLeaseHandler returns a handler. targetReader reads the target
-// Secrets and must not be a cached reader. projectCache may be nil, in which case
+// Secrets and must not be a cached reader. projectIDCache may be nil, in which case
 // project slugs are looked up on every reconcile.
 func NewInfisicalDynamicSecretLeaseHandler(
 	client client.Client,
@@ -26,7 +26,7 @@ func NewInfisicalDynamicSecretLeaseHandler(
 	scheme *runtime.Scheme,
 	isNamespaceScoped bool,
 	authResolver *auth.AuthStrategyResolver,
-	projectCache *cache.ResourceCache[string],
+	projectIDCache *cache.ResourceCache[string],
 	logger logr.Logger,
 ) *InfisicalDynamicSecretLeaseHandler {
 	return &InfisicalDynamicSecretLeaseHandler{
@@ -35,7 +35,7 @@ func NewInfisicalDynamicSecretLeaseHandler(
 			targetReader:      targetReader,
 			Scheme:            scheme,
 			IsNamespaceScoped: isNamespaceScoped,
-			session:           infisicalsession.NewResolver(client, isNamespaceScoped, authResolver, projectCache),
+			session:           infisicalsession.NewResolver(client, isNamespaceScoped, authResolver, projectIDCache),
 			logger:            logger,
 		},
 	}
@@ -51,7 +51,7 @@ type InfisicalDynamicSecretLeaseHandler struct {
 // lease in use is kept and has to be checked on time; otherwise the caller backs off.
 func (h *InfisicalDynamicSecretLeaseHandler) SyncLease(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (nextCheckAfter time.Duration, err error) {
 	if leaseCRD == nil {
-		return 0, model.ErrInvalidDynamicSecretLease
+		return 0, model.ErrInvalidDynamicSecretLeaseObject
 	}
 
 	original := leaseCRD.DeepCopy()
@@ -109,7 +109,7 @@ func (h *InfisicalDynamicSecretLeaseHandler) SyncLease(ctx context.Context, leas
 // stop working, and removes it from the status.
 func (h *InfisicalDynamicSecretLeaseHandler) RevokeLease(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (err error) {
 	if leaseCRD == nil {
-		return model.ErrInvalidDynamicSecretLease
+		return model.ErrInvalidDynamicSecretLeaseObject
 	}
 
 	if leaseCRD.Status.Lease == nil {

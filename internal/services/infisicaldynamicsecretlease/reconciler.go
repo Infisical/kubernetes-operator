@@ -38,16 +38,15 @@ const (
 	// maxRateLimitWait is the longest Retry-After delay worth waiting for inside a
 	// reconcile. A longer one fails the reconcile, which is then requeued after the delay.
 	maxRateLimitWait = 30 * time.Second
-	// maxRateLimitJitter spreads out retries of resources that were rate limited together.
-	maxRateLimitJitter = 500 * time.Millisecond
+	// rateLimitRetryJitter spreads out retries of resources that were rate limited together.
+	rateLimitRetryJitter = 500 * time.Millisecond
 )
 
 type InfisicalDynamicSecretLeaseReconciler struct {
 	client.Client
 	// targetReader reads the target Secrets straight from the API server. A cached read
 	// can miss a Secret the operator has just written, and a target that seems not to
-	// hold the lease costs a new lease. It also keeps updates of a target from failing
-	// on a conflict with a stale copy.
+	// hold the lease costs a new lease.
 	targetReader      client.Reader
 	Scheme            *runtime.Scheme
 	IsNamespaceScoped bool
@@ -57,10 +56,6 @@ type InfisicalDynamicSecretLeaseReconciler struct {
 
 // Validate checks the parts of the spec that the CRD schema can't express.
 func (r *InfisicalDynamicSecretLeaseReconciler) Validate(leaseCRD *v1beta1.InfisicalDynamicSecretLease) error {
-	if leaseCRD == nil {
-		return model.ErrInvalidDynamicSecretLease
-	}
-
 	spec := &leaseCRD.Spec
 
 	dynamicSecret := spec.DynamicSecret
@@ -160,20 +155,21 @@ var ErrTargetsNotWritable = errors.New("it isn't created until every target can 
 func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (string, error) {
 	now := time.Now()
 
-	// Done before anything can end the sync early, so a leftover lease is always cleaned up.
-	if err := r.settleUnwrittenLease(ctx, restClient, leaseCRD); err != nil {
-		return "", err
-	}
-
-	reason, err := r.replacementReason(ctx, leaseCRD, now)
+	targets, err := r.getTargets(ctx, leaseCRD)
 	if err != nil {
 		return "", err
 	}
 
+	// Done before anything can end the sync early, so a leftover lease is always cleaned up.
+	if err := r.settleUnwrittenLease(ctx, restClient, leaseCRD, targets); err != nil {
+		return "", err
+	}
+
+	reason := r.replacementReason(leaseCRD, targets, now)
 	if reason != "" {
 		// A new lease is only created once every target can be written. Otherwise each
 		// retry would create another lease for as long as a target can't be written.
-		if err := r.checkTargetsWritable(ctx, leaseCRD); err != nil {
+		if err := r.checkTargetsWritable(ctx, leaseCRD, targets); err != nil {
 			err = fmt.Errorf("a new lease is needed (%s), but %w: %w", reason, ErrTargetsNotWritable, err)
 			return "", errors.Join(err, r.keepLeaseAlive(ctx, restClient, leaseCRD, now))
 		}
@@ -190,7 +186,7 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 	}
 
 	if reason == "" {
-		return r.syncTargetMetadata(ctx, leaseCRD)
+		return r.syncTargetMetadata(ctx, leaseCRD, targets)
 	}
 
 	r.logger.Info("Replacing the lease", "reason", reason)
@@ -202,18 +198,14 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 // use, so it is revoked instead of left to expire. Unless a target does hold it: then the
 // sync was interrupted after it wrote the target and before it recorded that, and the
 // lease is recorded as written.
-func (r *InfisicalDynamicSecretLeaseReconciler) settleUnwrittenLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease) error {
+func (r *InfisicalDynamicSecretLeaseReconciler) settleUnwrittenLease(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease, targets []*corev1.Secret) error {
 	lease := leaseCRD.Status.Lease
 	if lease == nil || lease.Written {
 		return nil
 	}
 
-	for _, target := range leaseCRD.Spec.Targets {
-		secret, found, err := r.getTarget(ctx, target)
-		if err != nil {
-			return err
-		}
-		if found && secret.Annotations[constants.LEASE_ID_ANNOTATION] == lease.ID {
+	for _, secret := range targets {
+		if secret != nil && secret.Annotations[constants.LEASE_ID_ANNOTATION] == lease.ID {
 			return r.saveStatus(ctx, leaseCRD, func(status *v1beta1.InfisicalDynamicSecretLeaseStatus) {
 				status.Lease.Written = true
 			})
@@ -229,10 +221,10 @@ func (r *InfisicalDynamicSecretLeaseReconciler) settleUnwrittenLease(ctx context
 // checkTargetsWritable returns an error when a target can't be written, without changing
 // any target. It finds what stays wrong until someone fixes it, such as a namespace that
 // doesn't exist or a missing permission, before a lease is created.
-func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetsWritable(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) error {
+func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetsWritable(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, targets []*corev1.Secret) error {
 	var errs []error
-	for _, target := range leaseCRD.Spec.Targets {
-		if err := r.checkTargetWritable(ctx, leaseCRD, target); err != nil {
+	for i, target := range leaseCRD.Spec.Targets {
+		if err := r.checkTargetWritable(ctx, leaseCRD, target, targets[i]); err != nil {
 			errs = append(errs, fmt.Errorf("unable to write target %s: %w", targetName(target), err))
 		}
 	}
@@ -240,11 +232,12 @@ func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetsWritable(ctx context
 }
 
 // checkTargetWritable asks the API server whether the target Secret can be created or
-// updated, with a dry run that doesn't store anything.
-func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetWritable(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget) error {
-	existing, found, err := r.getTarget(ctx, target)
-	if err != nil {
-		return err
+// updated, with a dry run that doesn't store anything. existing is nil when the target
+// doesn't exist.
+func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetWritable(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget, existing *corev1.Secret) error {
+	found := existing != nil
+	if !found {
+		existing = &corev1.Secret{}
 	}
 
 	// The metadata is the one a real write sets, because what the API server and its
@@ -292,32 +285,28 @@ func (r *InfisicalDynamicSecretLeaseReconciler) keepLeaseAlive(ctx context.Conte
 
 // replacementReason returns why the current lease has to be replaced by a new one, or
 // an empty string when it can be kept.
-func (r *InfisicalDynamicSecretLeaseReconciler) replacementReason(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, now time.Time) (string, error) {
+func (r *InfisicalDynamicSecretLeaseReconciler) replacementReason(leaseCRD *v1beta1.InfisicalDynamicSecretLease, targets []*corev1.Secret, now time.Time) string {
 	lease := leaseCRD.Status.Lease
 	if lease == nil {
-		return "no lease has been created yet", nil
+		return "no lease has been created yet"
 	}
 	if lease.DynamicSecret != leaseCRD.Spec.DynamicSecret {
-		return "spec.dynamicSecret changed", nil
+		return "spec.dynamicSecret changed"
 	}
 	if reason := ageReplacementReason(lease, r.maxTTL(leaseCRD), now); reason != "" {
-		return reason, nil
+		return reason
 	}
 
 	// Infisical returns the credentials of a lease only when it is created and the
 	// operator doesn't keep them, so a target that doesn't hold them can only be
 	// written again from a new lease.
-	for _, target := range leaseCRD.Spec.Targets {
-		reason, err := r.targetDriftReason(ctx, target, lease.ID)
-		if err != nil {
-			return "", err
-		}
-		if reason != "" {
-			return fmt.Sprintf("target %s %s", targetName(target), reason), nil
+	for i, target := range leaseCRD.Spec.Targets {
+		if reason := targetDriftReason(targets[i], lease.ID); reason != "" {
+			return fmt.Sprintf("target %s %s", targetName(target), reason)
 		}
 	}
 
-	return "", nil
+	return ""
 }
 
 // maxTTL returns the max TTL of the dynamic secret, or 0 when it has none.
@@ -367,12 +356,14 @@ func (r *InfisicalDynamicSecretLeaseReconciler) replaceLease(ctx context.Context
 
 	credentials, err := r.createLease(ctx, restClient, leaseCRD)
 	if err == nil {
+		version := drift.DesiredState{Data: credentials}.Etag()
+
 		var written int
-		written, err = r.writeTargets(ctx, leaseCRD, credentials)
+		written, err = r.writeTargets(ctx, leaseCRD, credentials, version)
 		if written > 0 {
 			// The lease is kept even when some targets failed: the targets that were written
 			// would otherwise hold revoked credentials. The next reconcile replaces it.
-			return drift.DesiredState{Data: credentials}.Etag(), err
+			return version, err
 		}
 	}
 
@@ -515,22 +506,20 @@ func (r *InfisicalDynamicSecretLeaseReconciler) saveStatus(ctx context.Context, 
 // writeTargets writes the credentials of the current lease to every target and returns
 // how many targets were written. It carries on after a target fails, so that one target
 // that can't be written doesn't keep the others on the lease that is being replaced.
-func (r *InfisicalDynamicSecretLeaseReconciler) writeTargets(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, credentials map[string][]byte) (int, error) {
+func (r *InfisicalDynamicSecretLeaseReconciler) writeTargets(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, credentials map[string][]byte, version string) (int, error) {
 	var errs []error
 	written := 0
 
 	for _, target := range leaseCRD.Spec.Targets {
-		if err := r.writeTarget(ctx, leaseCRD, target, credentials); err != nil {
+		if err := r.writeTarget(ctx, leaseCRD, target, credentials, version); err != nil {
 			errs = append(errs, fmt.Errorf("unable to write target %s: %w", targetName(target), err))
 			continue
 		}
 		written++
 
 		if !leaseCRD.Status.Lease.Written {
-			// Recorded as soon as one target holds the lease, so a reconcile that is
-			// interrupted after this point doesn't revoke a lease that is in use. When it
-			// can't be saved now, it is saved with the rest of the status at the end of
-			// the reconcile.
+			// Recorded as soon as one target holds the lease. When it can't be saved now,
+			// it is saved with the rest of the status at the end of the reconcile.
 			err := r.saveStatus(context.WithoutCancel(ctx), leaseCRD, func(status *v1beta1.InfisicalDynamicSecretLeaseStatus) {
 				status.Lease.Written = true
 			})
@@ -544,14 +533,15 @@ func (r *InfisicalDynamicSecretLeaseReconciler) writeTargets(ctx context.Context
 }
 
 // writeTarget creates or updates a target Secret so it holds the credentials of the
-// current lease.
-func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget, credentials map[string][]byte) error {
+// current lease. The target is read again, so the update can't conflict with a copy that
+// was read before the lease was created.
+func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget, credentials map[string][]byte, version string) error {
 	existing, found, err := r.getTarget(ctx, target)
 	if err != nil {
 		return err
 	}
 
-	labels, annotations := r.targetMetadata(leaseCRD, target, existing, leaseCRD.Status.Lease.ID, drift.DesiredState{Data: credentials}.Etag())
+	labels, annotations := r.targetMetadata(leaseCRD, target, existing, leaseCRD.Status.Lease.ID, version)
 
 	if !found {
 		secret, err := r.newTargetSecret(leaseCRD, target, labels, annotations, credentials)
@@ -608,18 +598,11 @@ func (r *InfisicalDynamicSecretLeaseReconciler) newTargetSecret(leaseCRD *v1beta
 // syncTargetMetadata updates the labels and annotations of the targets when the ones
 // they should have changed, without touching their data, and returns the version of the
 // credentials the targets hold. It is only called when every target holds the current lease.
-func (r *InfisicalDynamicSecretLeaseReconciler) syncTargetMetadata(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (string, error) {
+func (r *InfisicalDynamicSecretLeaseReconciler) syncTargetMetadata(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, targets []*corev1.Secret) (string, error) {
 	version := ""
 
-	for _, target := range leaseCRD.Spec.Targets {
-		existing, found, err := r.getTarget(ctx, target)
-		if err != nil {
-			return "", err
-		}
-		if !found {
-			// Deleted since it was checked. The next reconcile replaces the lease.
-			return "", fmt.Errorf("target %s is missing", targetName(target))
-		}
+	for i, target := range leaseCRD.Spec.Targets {
+		existing := targets[i]
 		version = existing.Annotations[constants.SECRET_VERSION_ANNOTATION]
 
 		labels, annotations := r.targetMetadata(leaseCRD, target, existing, existing.Annotations[constants.LEASE_ID_ANNOTATION], version)
@@ -638,25 +621,36 @@ func (r *InfisicalDynamicSecretLeaseReconciler) syncTargetMetadata(ctx context.C
 }
 
 // targetDriftReason returns why a target doesn't hold the credentials of the lease, or
-// an empty string when it does. The annotations the operator sets on a target tell: one
+// an empty string when it does. secret is nil when the target doesn't exist. The annotations the operator sets on a target tell: one
 // names the lease the target was written from, the other is the etag of the data that
 // was written, as on the targets of an InfisicalStaticSecret.
-func (r *InfisicalDynamicSecretLeaseReconciler) targetDriftReason(ctx context.Context, target v1beta1.LeaseTarget, leaseID string) (string, error) {
-	secret, found, err := r.getTarget(ctx, target)
-	if err != nil {
-		return "", err
-	}
-
+func targetDriftReason(secret *corev1.Secret, leaseID string) string {
 	switch {
-	case !found:
-		return "is missing", nil
+	case secret == nil:
+		return "is missing"
 	case secret.Annotations[constants.LEASE_ID_ANNOTATION] != leaseID:
-		return "doesn't hold the current lease", nil
+		return "doesn't hold the current lease"
 	case secret.Annotations[constants.SECRET_VERSION_ANNOTATION] != (drift.DesiredState{Data: secret.Data}).Etag():
-		return "was edited outside the operator", nil
+		return "was edited outside the operator"
 	default:
-		return "", nil
+		return ""
 	}
+}
+
+// getTargets reads every target Secret, in the order of spec.targets. A target that
+// doesn't exist is nil.
+func (r *InfisicalDynamicSecretLeaseReconciler) getTargets(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) ([]*corev1.Secret, error) {
+	targets := make([]*corev1.Secret, len(leaseCRD.Spec.Targets))
+	for i, target := range leaseCRD.Spec.Targets {
+		secret, found, err := r.getTarget(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			targets[i] = secret
+		}
+	}
+	return targets, nil
 }
 
 // getTarget reads a target Secret. When the Secret doesn't exist, it returns a
@@ -744,7 +738,7 @@ func retryOnRateLimit(ctx context.Context, fn func() error) error {
 		if wait > maxRateLimitWait {
 			return err
 		}
-		wait += time.Duration(rand.Int64N(int64(maxRateLimitJitter)))
+		wait += time.Duration(rand.Int64N(int64(rateLimitRetryJitter)))
 
 		select {
 		case <-ctx.Done():

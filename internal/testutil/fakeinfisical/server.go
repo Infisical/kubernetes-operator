@@ -1,6 +1,6 @@
 // Package fakeinfisical provides an in-memory Infisical API for tests. It implements
-// the endpoints the operator uses to push secrets, with the same status codes and
-// error messages as the real API for the cases the operator handles.
+// the endpoints the operator uses to push secrets and to lease dynamic secrets, with the
+// same status codes and error messages as the real API for the cases the operator handles.
 package fakeinfisical
 
 import (
@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -28,23 +29,28 @@ type Secret struct {
 type Server struct {
 	*httptest.Server
 
-	mu            sync.Mutex
-	folders       map[string]bool
-	secrets       map[string]*Secret
-	projects      map[string]string // slug -> ID
-	approvalPaths map[string]bool
-	nextID        int
-	requests      []string
-	stall         chan struct{}
+	mu             sync.Mutex
+	folders        map[string]bool
+	secrets        map[string]*Secret
+	projects       map[string]string // slug -> ID
+	approvalPaths  map[string]bool
+	dynamicSecrets map[string]*storedDynamicSecret
+	leases         map[string]*storedLease
+	rateLimits     []*rateLimit
+	nextID         int
+	requests       []string
+	stall          chan struct{}
 }
 
 // New starts a fake Infisical in which every given environment of every given project exists.
 func New(projectIDs []string, environments []string) *Server {
 	s := &Server{
-		folders:       map[string]bool{},
-		secrets:       map[string]*Secret{},
-		projects:      map[string]string{},
-		approvalPaths: map[string]bool{},
+		folders:        map[string]bool{},
+		secrets:        map[string]*Secret{},
+		projects:       map[string]string{},
+		approvalPaths:  map[string]bool{},
+		dynamicSecrets: map[string]*storedDynamicSecret{},
+		leases:         map[string]*storedLease{},
 	}
 	for _, projectID := range projectIDs {
 		for _, env := range environments {
@@ -59,6 +65,10 @@ func New(projectIDs []string, environments []string) *Server {
 	mux.HandleFunc("GET /api/v4/secrets/id/{id}", s.getSecretByID)
 	mux.HandleFunc("POST /api/v2/folders", s.createFolder)
 	mux.HandleFunc("GET /api/v1/projects/slug/{slug}", s.getProjectBySlug)
+	mux.HandleFunc("GET /api/v1/projects/{id}", s.getProjectByID)
+	mux.HandleFunc("POST /api/v1/dynamic-secrets/leases", s.createLease)
+	mux.HandleFunc("POST /api/v1/dynamic-secrets/leases/{leaseId}/renew", s.renewLease)
+	mux.HandleFunc("DELETE /api/v1/dynamic-secrets/leases/{leaseId}", s.revokeLease)
 	s.Server = httptest.NewServer(s.record(mux))
 	return s
 }
@@ -165,9 +175,17 @@ func (s *Server) ResetRequests() {
 func (s *Server) record(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		s.requests = append(s.requests, r.Method+" "+r.URL.Path)
+		request := r.Method + " " + r.URL.Path
+		s.requests = append(s.requests, request)
 		stall := s.stall
+		retryAfter, rateLimited := s.takeRateLimitLocked(request)
 		s.mu.Unlock()
+
+		if rateLimited {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeError(w, http.StatusTooManyRequests, "Rate limit exceeded")
+			return
+		}
 
 		if stall != nil {
 			select {

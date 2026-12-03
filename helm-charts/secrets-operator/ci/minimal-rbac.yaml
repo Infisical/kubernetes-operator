@@ -67,6 +67,7 @@ rules:
       - clustergenerators
       - infisicalauths
       - infisicalconnections
+      - infisicaldynamicsecretleases
       - infisicaldynamicsecrets
       - infisicalpushsecrets
       - infisicalsecrets
@@ -83,6 +84,7 @@ rules:
   - apiGroups:
       - secrets.infisical.com
     resources:
+      - infisicaldynamicsecretleases/finalizers
       - infisicaldynamicsecrets/finalizers
       - infisicalpushsecrets/finalizers
       - infisicalsecrets/finalizers
@@ -95,6 +97,7 @@ rules:
     resources:
       - infisicalauths/status
       - infisicalconnections/status
+      - infisicaldynamicsecretleases/status
       - infisicaldynamicsecrets/status
       - infisicalpushsecrets/status
       - infisicalsecrets/status

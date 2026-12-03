@@ -162,7 +162,7 @@ func (r *InfisicalDynamicSecretReconciler) CreateDynamicSecretLease(ctx context.
 		return fmt.Errorf("unable to create lease [err=%s]", err)
 	}
 
-	newLeaseStatus := &v1alpha1.InfisicalDynamicSecretLease{
+	newLeaseStatus := &v1alpha1.DynamicSecretLease{
 		ID:                lease.Id,
 		ExpiresAt:         metav1.NewTime(lease.ExpireAt),
 		CreationTimestamp: metav1.NewTime(time.Now()),

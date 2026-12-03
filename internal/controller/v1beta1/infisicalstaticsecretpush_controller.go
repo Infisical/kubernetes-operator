@@ -109,7 +109,7 @@ func (r *InfisicalStaticSecretPushReconciler) Reconcile(ctx context.Context, req
 
 	// The finalizer is only needed to delete the pushed secrets, so it follows the deletion policy.
 	wantsFinalizer := push.Spec.SyncOptions.GetDeletionPolicy() == secretsv1beta1.PushDeletionPolicyDelete
-	if err := r.setFinalizer(ctx, &push, wantsFinalizer); err != nil {
+	if err := setFinalizer(ctx, r.Client, &push, constants.INFISICAL_STATIC_SECRET_PUSH_FINALIZER_NAME, wantsFinalizer); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -181,32 +181,12 @@ func (r *InfisicalStaticSecretPushReconciler) reconcileDelete(
 		}
 	}
 
-	if err := r.setFinalizer(ctx, push, false); err != nil {
+	if err := setFinalizer(ctx, r.Client, push, constants.INFISICAL_STATIC_SECRET_PUSH_FINALIZER_NAME, false); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	logger.Info("Removed finalizer from Static Secret Push CRD")
 	return ctrl.Result{}, nil
-}
-
-// setFinalizer adds or removes the finalizer. The patch carries the resource version,
-// so it fails on a conflict instead of overwriting finalizers set by someone else.
-func (r *InfisicalStaticSecretPushReconciler) setFinalizer(ctx context.Context, push *secretsv1beta1.InfisicalStaticSecretPush, present bool) error {
-	if controllerutil.ContainsFinalizer(push, constants.INFISICAL_STATIC_SECRET_PUSH_FINALIZER_NAME) == present {
-		return nil
-	}
-
-	original := push.DeepCopy()
-	if present {
-		controllerutil.AddFinalizer(push, constants.INFISICAL_STATIC_SECRET_PUSH_FINALIZER_NAME)
-	} else {
-		controllerutil.RemoveFinalizer(push, constants.INFISICAL_STATIC_SECRET_PUSH_FINALIZER_NAME)
-	}
-
-	if err := r.Patch(ctx, push, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
-		return fmt.Errorf("unable to update finalizers: %w", err)
-	}
-	return nil
 }
 
 func (r *InfisicalStaticSecretPushReconciler) SetupWithManager(mgr ctrl.Manager) error {

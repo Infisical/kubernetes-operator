@@ -20,6 +20,7 @@ const INFISICAL_MACHINE_IDENTITY_CLIENT_SECRET = "clientSecret"
 
 const INFISICAL_TOKEN_SECRET_KEY_NAME = "infisicalToken"
 const SECRET_VERSION_ANNOTATION = "secrets.infisical.com/version"                  // used to set the version of secrets via Etag
+const LEASE_ID_ANNOTATION = "secrets.infisical.com/lease-id"                       // ID of the dynamic secret lease whose credentials a Secret holds
 const MANAGED_LABELS_ANNOTATION = "secrets.infisical.com/managed-labels"           // comma-separated list of label keys we manage
 const MANAGED_ANNOTATIONS_ANNOTATION = "secrets.infisical.com/managed-annotations" // comma-separated list of annotation keys we manage
 const OPERATOR_SETTINGS_CONFIGMAP_NAME = "infisical-config"
@@ -32,6 +33,7 @@ const DEFAULT_INFISICAL_AUTH_NAME = "default"
 const INFISICAL_PUSH_SECRET_FINALIZER_NAME = "pushsecret.secrets.infisical.com/finalizer"
 const INFISICAL_DYNAMIC_SECRET_FINALIZER_NAME = "dynamicsecret.secrets.infisical.com/finalizer"
 const INFISICAL_STATIC_SECRET_PUSH_FINALIZER_NAME = "staticsecretpush.secrets.infisical.com/finalizer"
+const INFISICAL_DYNAMIC_SECRET_LEASE_FINALIZER_NAME = "dynamicsecretlease.secrets.infisical.com/finalizer"
 
 type PushSecretReplacePolicy string
 type PushSecretDeletionPolicy string

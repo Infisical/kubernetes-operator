@@ -676,3 +676,79 @@ func (n *NodeJSService) RevokeAccessToken(t TestingT, accessToken string) {
 		t.Fatalf("infra.RevokeAccessToken: returned %d: %s", r.StatusCode(), r.String())
 	}
 }
+
+// CreatePostgresDynamicSecret creates a dynamic secret that hands out roles of the
+// stack's own Postgres database. maxTTL may be empty for no max TTL.
+func (n *NodeJSService) CreatePostgresDynamicSecret(t TestingT, projectSlug, environment, secretPath, name, defaultTTL, maxTTL string) {
+	t.Helper()
+
+	body := map[string]any{
+		"projectSlug":     projectSlug,
+		"environmentSlug": environment,
+		"path":            secretPath,
+		"name":            name,
+		"defaultTTL":      defaultTTL,
+		"provider": map[string]any{
+			"type": "sql-database",
+			"inputs": map[string]any{
+				"client": "postgres",
+				// The API reaches the database by its alias on the Docker network.
+				"host":                "db",
+				"port":                5432,
+				"database":            pgDB,
+				"username":            pgUser,
+				"password":            pgPassword,
+				"creationStatement":   `CREATE USER "{{username}}" WITH ENCRYPTED PASSWORD '{{password}}' VALID UNTIL '{{expiration}}';`,
+				"revocationStatement": `DROP ROLE "{{username}}";`,
+				"renewStatement":      `ALTER ROLE "{{username}}" VALID UNTIL '{{expiration}}';`,
+			},
+		},
+	}
+	if maxTTL != "" {
+		body["maxTTL"] = maxTTL
+	}
+
+	resp, err := n.client.R().
+		SetAuthToken(n.identityToken).
+		SetBody(body).
+		Post("/api/v1/dynamic-secrets")
+	if err != nil {
+		t.Fatalf("infra.CreatePostgresDynamicSecret: request failed: %v", err)
+	}
+	if resp.IsError() {
+		t.Fatalf("infra.CreatePostgresDynamicSecret: returned %d: %s", resp.StatusCode(), resp.String())
+	}
+}
+
+// ListDynamicSecretLeaseIDs returns the IDs of the leases of a dynamic secret that exist.
+// Revoked and expired leases don't exist anymore.
+func (n *NodeJSService) ListDynamicSecretLeaseIDs(t TestingT, projectSlug, environment, secretPath, name string) []string {
+	t.Helper()
+
+	var result struct {
+		Leases []struct {
+			ID string `json:"id"`
+		} `json:"leases"`
+	}
+	resp, err := n.client.R().
+		SetAuthToken(n.identityToken).
+		SetQueryParams(map[string]string{
+			"projectSlug":     projectSlug,
+			"environmentSlug": environment,
+			"path":            secretPath,
+		}).
+		SetResult(&result).
+		Get(fmt.Sprintf("/api/v1/dynamic-secrets/%s/leases", name))
+	if err != nil {
+		t.Fatalf("infra.ListDynamicSecretLeaseIDs: request failed: %v", err)
+	}
+	if resp.IsError() {
+		t.Fatalf("infra.ListDynamicSecretLeaseIDs: returned %d: %s", resp.StatusCode(), resp.String())
+	}
+
+	ids := make([]string, 0, len(result.Leases))
+	for _, lease := range result.Leases {
+		ids = append(ids, lease.ID)
+	}
+	return ids
+}

@@ -281,7 +281,7 @@ var _ = Describe("InfisicalDynamicSecretLease", Ordered, ContinueOnFailure, func
 			cond := meta.FindStatusCondition(getLease("e2e-lease-blocked").Status.Conditions, "secrets.infisical.com/LastReconcileStatus")
 			g.Expect(cond).NotTo(BeNil())
 			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
-			g.Expect(cond.Message).To(ContainSubstring("isn't created until every target can be written"))
+			g.Expect(cond.Message).To(ContainSubstring("not every target can be read and written"))
 		}).WithTimeout(leaseTimeout).WithPolling(pollInterval).Should(Succeed())
 
 		// The operator keeps retrying, and none of the retries creates a lease or writes the other target.

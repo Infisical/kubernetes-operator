@@ -141,9 +141,9 @@ func (r *InfisicalDynamicSecretLeaseReconciler) InvalidateOnUnauthorized(session
 	r.session.InvalidateOnUnauthorized(session, err)
 }
 
-// ErrTargetsNotWritable is returned when a new lease is needed but isn't created,
-// because a target couldn't be written.
-var ErrTargetsNotWritable = errors.New("it isn't created until every target can be written")
+// ErrTargetsUnavailable is returned when the sync stops because a target can't be read
+// or written. No lease is created then, and the lease that is in use is kept alive.
+var ErrTargetsUnavailable = errors.New("not every target can be read and written")
 
 // EnsureLease makes every target hold the credentials of a valid lease. It keeps the
 // current lease when it can, renews it when it is close to its expiry, and replaces it
@@ -157,7 +157,10 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 
 	targets, err := r.getTargets(ctx, leaseCRD)
 	if err != nil {
-		return "", err
+		// Without the targets the lease can't be checked, but it is still renewed, so the
+		// targets that hold it keep working credentials.
+		err = fmt.Errorf("unable to check the lease, because %w: %w", ErrTargetsUnavailable, err)
+		return "", errors.Join(err, r.keepLeaseAlive(ctx, restClient, leaseCRD, now))
 	}
 
 	// Done before anything can end the sync early, so a leftover lease is always cleaned up.
@@ -166,20 +169,12 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 	}
 
 	reason := r.replacementReason(leaseCRD, targets, now)
-	if reason != "" {
-		// A new lease is only created once every target can be written. Otherwise each
-		// retry would create another lease for as long as a target can't be written.
-		if err := r.checkTargetsWritable(ctx, leaseCRD, targets); err != nil {
-			err = fmt.Errorf("a new lease is needed (%s), but %w: %w", reason, ErrTargetsNotWritable, err)
-			return "", errors.Join(err, r.keepLeaseAlive(ctx, restClient, leaseCRD, now))
-		}
-	}
-
+	renewalRefused := false
 	if reason == "" && renewalDue(leaseCRD.Status.Lease, randomRenewalThresholdPercent(), now) {
 		err := r.renewLease(ctx, restClient, leaseCRD)
 		if errors.Is(err, api.ErrLeaseNotRenewable) {
 			r.logger.Info("Infisical refused to renew the lease", "leaseId", leaseCRD.Status.Lease.ID, "error", err.Error())
-			reason = "the lease can no longer be renewed"
+			reason, renewalRefused = "the lease can no longer be renewed", true
 		} else if err != nil {
 			return "", fmt.Errorf("unable to renew lease %s: %w", leaseCRD.Status.Lease.ID, err)
 		}
@@ -187,6 +182,16 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 
 	if reason == "" {
 		return r.syncTargetMetadata(ctx, leaseCRD, targets)
+	}
+
+	// A new lease is only created once every target can be written. Otherwise each retry
+	// would create another lease for as long as a target can't be written.
+	if err := r.checkTargetsWritable(ctx, leaseCRD, targets); err != nil {
+		err = fmt.Errorf("a new lease is needed (%s), but isn't created, because %w: %w", reason, ErrTargetsUnavailable, err)
+		if renewalRefused {
+			return "", err
+		}
+		return "", errors.Join(err, r.keepLeaseAlive(ctx, restClient, leaseCRD, now))
 	}
 
 	r.logger.Info("Replacing the lease", "reason", reason)
@@ -269,8 +274,8 @@ func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetWritable(ctx context.
 }
 
 // keepLeaseAlive renews the current lease when it is due, while it can't be replaced
-// because a target can't be written. The targets that hold it keep working credentials
-// this way.
+// because a target can't be read or written. The targets that hold it keep working
+// credentials this way.
 func (r *InfisicalDynamicSecretLeaseReconciler) keepLeaseAlive(ctx context.Context, restClient *resty.Client, leaseCRD *v1beta1.InfisicalDynamicSecretLease, now time.Time) error {
 	lease := leaseCRD.Status.Lease
 	if !leaseInUse(lease, now) || !renewalDue(lease, randomRenewalThresholdPercent(), now) {

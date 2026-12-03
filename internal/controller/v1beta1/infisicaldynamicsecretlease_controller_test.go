@@ -240,7 +240,7 @@ var _ = Describe("InfisicalDynamicSecretLease Controller", func() {
 
 		for range 3 {
 			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: leaseKey})
-			Expect(err).To(MatchError(ContainSubstring("isn't created until every target can be written")))
+			Expect(err).To(MatchError(ContainSubstring("not every target can be read and written")))
 		}
 
 		Expect(infisical.CountRequests("POST /api/v1/dynamic-secrets/leases")).To(BeZero())

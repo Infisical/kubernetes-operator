@@ -85,9 +85,9 @@ func (h *InfisicalDynamicSecretLeaseHandler) SyncLease(ctx context.Context, leas
 	if err != nil {
 		h.reconciler.InvalidateOnUnauthorized(session, err)
 
-		// The lease that is in use is kept until the targets can be written, so it is
-		// checked as often as on a successful sync, to renew it in time.
-		if now := time.Now(); errors.Is(err, ErrTargetsNotWritable) && leaseInUse(leaseCRD.Status.Lease, now) {
+		// The lease that is in use is kept until the targets can be read and written, so
+		// it is checked as often as on a successful sync, to renew it in time.
+		if now := time.Now(); errors.Is(err, ErrTargetsUnavailable) && leaseInUse(leaseCRD.Status.Lease, now) {
 			return nextCheck(leaseCRD.Status.Lease, now), err
 		}
 		return 0, err

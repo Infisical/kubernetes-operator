@@ -62,6 +62,8 @@ type testEnv struct {
 	// unwritableTargets holds the names of the target Secrets that can't be created or
 	// updated, which a dry run reports too.
 	unwritableTargets map[string]bool
+	// unreadableTargets holds the names of the target Secrets that can't be read.
+	unreadableTargets map[string]bool
 	// failingWrites holds the names of the target Secrets whose writes fail although a
 	// dry run of them succeeds.
 	failingWrites map[string]bool
@@ -103,7 +105,7 @@ func newTestEnv(objects ...client.Object) *testEnv {
 	Expect(appsv1.AddToScheme(scheme)).To(Succeed())
 	Expect(v1beta1.AddToScheme(scheme)).To(Succeed())
 
-	env := &testEnv{ctx: context.Background(), infisical: server, unwritableTargets: map[string]bool{}, failingWrites: map[string]bool{}}
+	env := &testEnv{ctx: context.Background(), infisical: server, unwritableTargets: map[string]bool{}, unreadableTargets: map[string]bool{}, failingWrites: map[string]bool{}}
 
 	beforeWrite := func(obj client.Object, dryRun bool) error {
 		if _, isSecret := obj.(*corev1.Secret); !isSecret {
@@ -123,6 +125,12 @@ func newTestEnv(objects ...client.Object) *testEnv {
 		WithObjects(append(objects, connection, infisicalAuth)...).
 		WithStatusSubresource(&v1beta1.InfisicalDynamicSecretLease{}).
 		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isSecret := obj.(*corev1.Secret); isSecret && env.unreadableTargets[key.Name] {
+					return fmt.Errorf("secrets %q is forbidden", key.Name)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				options := &client.CreateOptions{}
 				options.ApplyOptions(opts)
@@ -603,7 +611,7 @@ var _ = Describe("SyncLease", func() {
 			for range 3 {
 				nextCheckAfter, err := env.handler.SyncLease(env.ctx, env.get(leaseCRD))
 
-				Expect(err).To(MatchError(svc.ErrTargetsNotWritable))
+				Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
 				Expect(err).To(MatchError(ContainSubstring("unable to write target default/worker-credentials")))
 				// No lease has to be kept alive, so the caller backs off.
 				Expect(nextCheckAfter).To(BeZero())
@@ -625,7 +633,7 @@ var _ = Describe("SyncLease", func() {
 			for range 3 {
 				nextCheckAfter, err := env.handler.SyncLease(env.ctx, env.get(leaseCRD))
 
-				Expect(err).To(MatchError(svc.ErrTargetsNotWritable))
+				Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
 				// The lease is checked as on a successful sync, so it is renewed in time.
 				Expect(nextCheckAfter).To(Equal(5 * time.Minute))
 			}
@@ -644,7 +652,7 @@ var _ = Describe("SyncLease", func() {
 
 			synced, err := env.sync(leaseCRD)
 
-			Expect(err).To(MatchError(svc.ErrTargetsNotWritable))
+			Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
 			Expect(env.countLeaseRequests("renew")).To(Equal(1))
 			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
 			Expect(synced.Status.Lease.ID).To(Equal(leaseCRD.Status.Lease.ID))
@@ -691,7 +699,7 @@ var _ = Describe("SyncLease", func() {
 
 			// The caller needs the error of the renewal to act on it: wait for a rate limit
 			// to pass, or log in again when the access token was rejected.
-			Expect(err).To(MatchError(svc.ErrTargetsNotWritable))
+			Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
 			var rateLimited *api.TooManyRequestsError
 			Expect(errors.As(err, &rateLimited)).To(BeTrue())
 			Expect(err).To(MatchError(ContainSubstring("unable to renew lease " + leaseCRD.Status.Lease.ID)))
@@ -710,9 +718,40 @@ var _ = Describe("SyncLease", func() {
 
 			synced, err := env.sync(leaseCRD)
 
-			Expect(err).To(MatchError(svc.ErrTargetsNotWritable))
+			Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
 			Expect(env.infisical.LeaseExists(failed.Status.Lease.ID)).To(BeFalse())
 			Expect(synced.Status.Lease).To(BeNil())
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
+		})
+
+		It("renews the lease that is in use while a target can't be read", func() {
+			env := newTestEnv()
+			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("worker-credentials")}))
+			env.unreadableTargets["worker-credentials"] = true
+			env.ageLease(leaseCRD, 55*time.Minute, 5*time.Minute)
+
+			nextCheckAfter, err := env.handler.SyncLease(env.ctx, env.get(leaseCRD))
+
+			Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
+			Expect(err).To(MatchError(ContainSubstring("worker-credentials")))
+			Expect(nextCheckAfter).To(BeNumerically(">", 0))
+			Expect(env.countLeaseRequests("renew")).To(Equal(1))
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
+			Expect(env.get(leaseCRD).Status.Lease.LastRenewedAt).NotTo(BeNil())
+		})
+
+		It("doesn't create a lease when the renewal is refused and a target can't be written", func() {
+			env := newTestEnv()
+			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")}))
+			env.ageLease(leaseCRD, 55*time.Minute, 5*time.Minute)
+			env.infisical.ExpireLease(leaseCRD.Status.Lease.ID)
+			env.unwritableTargets["credentials"] = true
+
+			for range 3 {
+				_, err := env.sync(leaseCRD)
+				Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
+			}
+
 			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
 		})
 

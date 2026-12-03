@@ -377,7 +377,8 @@ var _ = Describe("SyncLease", func() {
 
 			Expect(env.secret("credentials").ResourceVersion).To(Equal(before.ResourceVersion))
 			Expect(env.deployedVersion("app", "credentials")).To(Equal(deployedBefore))
-			Expect(condition(synced, svc.ConditionAutoRedeployReady).Message).To(Equal("0 deployments were redeployed due to secret changes"))
+			// The condition counts the workloads consuming the targets, not the redeploys of this reconcile.
+			Expect(condition(synced, svc.ConditionAutoRedeployReady).Message).To(Equal("1 deployments were redeployed due to secret changes"))
 		})
 
 		It("doesn't renew a lease that still has most of its lifetime left", func() {

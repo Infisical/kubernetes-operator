@@ -21,6 +21,11 @@ var (
 	// the environment and path.
 	ErrApprovalRequired = errors.New("change requires approval")
 
+	// ErrLeaseNotRenewable is returned when Infisical refuses to renew a lease for good:
+	// the lease no longer exists, or renewing it would exceed the max TTL of its dynamic
+	// secret. The lease has to be replaced by a new one.
+	ErrLeaseNotRenewable = errors.New("lease cannot be renewed")
+
 	RetryAfterHeader = "retry-after"
 )
 

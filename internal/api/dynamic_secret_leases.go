@@ -10,11 +10,6 @@ import (
 	"github.com/go-resty/resty/v2"
 )
 
-// ErrLeaseNotRenewable is returned when Infisical refuses to renew a lease for good:
-// the lease no longer exists, or renewing it would exceed the max TTL of its dynamic
-// secret. The lease has to be replaced by a new one.
-var ErrLeaseNotRenewable = errors.New("lease cannot be renewed")
-
 // DynamicSecretLocation identifies the folder of a dynamic secret. The lease API takes
 // the slug of the project, not its ID.
 type DynamicSecretLocation struct {

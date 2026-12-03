@@ -560,7 +560,7 @@ func (r *InfisicalDynamicSecretLeaseReconciler) getTarget(ctx context.Context, t
 
 // ReloadWorkloads redeploys the workloads that opted into auto-reload and consume a
 // target but don't run on the given version of its credentials yet. It returns how many
-// workloads were redeployed.
+// workloads consume the targets, like InfisicalStaticSecret reports them.
 //
 // It runs on every reconcile and not only after a new lease was written, so a redeploy
 // that failed, or was skipped because a target couldn't be written, still happens later.
@@ -570,19 +570,19 @@ func (r *InfisicalDynamicSecretLeaseReconciler) ReloadWorkloads(ctx context.Cont
 	}
 
 	var errs []error
-	totalRedeployed := 0
+	totalAffected := 0
 
 	for _, target := range leaseCRD.Spec.Targets {
 		ref := kubetarget.Ref{Kind: v1beta1.SecretTargetKindSecret, Namespace: target.Namespace, Name: target.Name}
 
-		_, redeployed, err := kubetarget.PropagateToWorkloads(ctx, r.Client, ref, version)
-		totalRedeployed += redeployed
+		affected, _, err := kubetarget.PropagateToWorkloads(ctx, r.Client, ref, version)
+		totalAffected += affected
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to reconcile dependent resources of target %s: %w", targetName(target), err))
 		}
 	}
 
-	return totalRedeployed, errors.Join(errs...)
+	return totalAffected, errors.Join(errs...)
 }
 
 func targetName(target v1beta1.LeaseTarget) types.NamespacedName {

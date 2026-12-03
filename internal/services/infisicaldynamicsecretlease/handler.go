@@ -89,8 +89,8 @@ func (h *InfisicalDynamicSecretLeaseHandler) SyncLease(ctx context.Context, leas
 	// Workloads are only redeployed here, after every target holds the lease. Redeploying
 	// one earlier could restart its pods on credentials that are revoked when another
 	// target then fails.
-	redeployed, err := h.reconciler.ReloadWorkloads(ctx, leaseCRD, version)
-	setAutoRedeployReadyCondition(leaseCRD, redeployed)
+	affectedWorkloads, err := h.reconciler.ReloadWorkloads(ctx, leaseCRD, version)
+	setAutoRedeployReadyCondition(leaseCRD, affectedWorkloads)
 	if err != nil {
 		return 0, err
 	}

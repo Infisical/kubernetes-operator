@@ -19,21 +19,24 @@ type LdapIdentityDetails struct {
 }
 
 type SingleEnvironmentVariable struct {
-	Key        string `json:"key"`
-	Value      string `json:"value"`
-	SecretPath string `json:"secretPath"`
-	Type       string `json:"type"`
-	ID         string `json:"id"`
+	Key        string   `json:"key"`
+	Value      string   `json:"value"`
+	SecretPath string   `json:"secretPath"`
+	Type       string   `json:"type"`
+	ID         string   `json:"id"`
+	Tags       []string `json:"tags"`
 }
 
 type SecretTemplateOptions struct {
-	Value      string `json:"value"`
-	SecretPath string `json:"secretPath"`
+	Value      string   `json:"value"`
+	SecretPath string   `json:"secretPath"`
+	Tags       []string `json:"tags"` // tag slugs
 }
 
 type V1TemplateOptions struct {
-	Value      string `json:"value"`
-	SecretPath string `json:"secretPath"`
+	Value      string   `json:"value"`
+	SecretPath string   `json:"secretPath"`
+	Tags       []string `json:"tags"` // tag slugs
 }
 
 func (o V1TemplateOptions) String() string {

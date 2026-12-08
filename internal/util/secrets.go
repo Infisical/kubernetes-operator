@@ -24,6 +24,14 @@ type SecretsResult struct {
 	NotModified bool
 }
 
+func tagSlugs(secret infisical.Secret) []string {
+	var slugs []string
+	for _, tag := range secret.Tags {
+		slugs = append(slugs, tag.Slug)
+	}
+	return slugs
+}
+
 func VerifyServiceToken(serviceToken string) (string, error) {
 	serviceTokenParts := strings.SplitN(serviceToken, ".", 4)
 	if len(serviceTokenParts) < 4 {
@@ -92,6 +100,7 @@ func GetPlainTextSecretsViaMachineIdentity(infisicalClient infisical.InfisicalCl
 				Type:       secret.Type,
 				ID:         secret.ID,
 				SecretPath: secret.SecretPath,
+				Tags:       tagSlugs(secret),
 			})
 		}
 
@@ -119,6 +128,7 @@ func GetPlainTextSecretsViaMachineIdentity(infisicalClient infisical.InfisicalCl
 			Type:       secret.Type,
 			ID:         secret.ID,
 			SecretPath: secret.SecretPath,
+			Tags:       tagSlugs(secret),
 		})
 	}
 
@@ -177,6 +187,7 @@ func GetPlainTextSecretsViaServiceToken(infisicalClient infisical.InfisicalClien
 			Type:       secret.Type,
 			ID:         secret.ID,
 			SecretPath: secret.SecretPath,
+			Tags:       tagSlugs(secret),
 		})
 	}
 
@@ -248,6 +259,7 @@ func GetPlainTextSecretsViaServiceAccount(infisicalClient infisical.InfisicalCli
 			Type:       secret.Type,
 			ID:         secret.ID,
 			SecretPath: secret.SecretPath,
+			Tags:       tagSlugs(secret),
 		})
 	}
 

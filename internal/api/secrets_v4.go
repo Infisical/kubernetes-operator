@@ -25,13 +25,27 @@ type ListSecretsRequest struct {
 }
 
 type Secret struct {
-	ID          string `json:"id"`
-	Type        string `json:"type"`
-	SecretKey   string `json:"secretKey"`
-	Environment string `json:"environment"`
-	SecretValue string `json:"secretValue"`
-	SecretPath  string `json:"secretPath"`
-	ProjectID   string `json:"workspace"`
+	ID          string      `json:"id"`
+	Type        string      `json:"type"`
+	SecretKey   string      `json:"secretKey"`
+	Environment string      `json:"environment"`
+	SecretValue string      `json:"secretValue"`
+	SecretPath  string      `json:"secretPath"`
+	ProjectID   string      `json:"workspace"`
+	Tags        []SecretTag `json:"tags,omitempty"`
+}
+
+type SecretTag struct {
+	Slug string `json:"slug"`
+}
+
+// TagSlugs returns the slugs of the secret's tags.
+func (s Secret) TagSlugs() []string {
+	var slugs []string
+	for _, tag := range s.Tags {
+		slugs = append(slugs, tag.Slug)
+	}
+	return slugs
 }
 
 type SecretImport struct {

@@ -267,6 +267,68 @@ var _ = Describe("InfisicalDynamicSecretLease Controller", func() {
 		Expect(infisical.Leases()).To(HaveLen(1))
 	})
 
+	// addTLSTarget adds a target that is an existing Secret of the type kubernetes.io/tls.
+	// The API server rejects the credentials of a lease for it, because they lack its keys.
+	addTLSTarget := func() types.NamespacedName {
+		GinkgoHelper()
+		tlsKey := types.NamespacedName{Name: "lease-tls-target-" + suffix, Namespace: "default"}
+		tlsSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: tlsKey.Name, Namespace: tlsKey.Namespace},
+			Type:       corev1.SecretTypeTLS,
+			Data:       map[string][]byte{corev1.TLSCertKey: []byte("cert"), corev1.TLSPrivateKeyKey: []byte("key")},
+		}
+		Expect(k8sClient.Create(ctx, tlsSecret)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, tlsSecret)) })
+
+		leaseCRD := getLeaseCRD()
+		leaseCRD.Spec.Targets = append(leaseCRD.Spec.Targets, secretsv1beta1.LeaseTarget{
+			Name: tlsKey.Name, Namespace: tlsKey.Namespace, CreationPolicy: secretsv1beta1.CreationPolicyOrphan,
+		})
+		Expect(k8sClient.Update(ctx, leaseCRD)).To(Succeed())
+		return tlsKey
+	}
+
+	It("writes no target and revokes the lease when a target rejects its credentials", func() {
+		createLeaseCRD(secretsv1beta1.LeaseOptions{})
+		tlsKey := addTLSTarget()
+
+		for range 3 {
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: leaseKey})
+			Expect(err).To(MatchError(ContainSubstring("unable to write target " + tlsKey.String())))
+		}
+
+		// Every lease that was created for a retry was revoked again.
+		Expect(infisical.CountRequests("POST /api/v1/dynamic-secrets/leases")).To(Equal(3))
+		Expect(infisical.Leases()).To(BeEmpty())
+		Expect(getLeaseCRD().Status.Lease).To(BeNil())
+		// The target that could have been written wasn't, and the other one is untouched.
+		Expect(k8sErrors.IsNotFound(k8sClient.Get(ctx, targetKey, &corev1.Secret{}))).To(BeTrue())
+		tlsSecret := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, tlsKey, tlsSecret)).To(Succeed())
+		Expect(tlsSecret.Data).To(HaveKey(corev1.TLSCertKey))
+	})
+
+	It("keeps the lease that is in use when a new target rejects the credentials", func() {
+		createLeaseCRD(secretsv1beta1.LeaseOptions{})
+		reconcileLease()
+		leaseID := getLeaseCRD().Status.Lease.ID
+		addTLSTarget()
+
+		for range 3 {
+			result := reconcileLease()
+			Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
+		}
+
+		leaseCRD := getLeaseCRD()
+		Expect(leaseCRD.Status.Lease.ID).To(Equal(leaseID))
+		Expect(leaseCRD.Status.Lease.Written).To(BeTrue())
+		Expect(leaseCRD.Status.Error).To(BeTrue())
+		Expect(infisical.Leases()).To(HaveLen(1))
+		secret := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, targetKey, secret)).To(Succeed())
+		Expect(secret.Annotations).To(HaveKeyWithValue(constants.LEASE_ID_ANNOTATION, leaseID))
+	})
+
 	It("doesn't create a second lease when the cache still holds the resource without its lease", func() {
 		createLeaseCRD(secretsv1beta1.LeaseOptions{})
 		stale := getLeaseCRD()

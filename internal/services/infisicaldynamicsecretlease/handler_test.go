@@ -64,6 +64,9 @@ type testEnv struct {
 	unwritableTargets map[string]bool
 	// unreadableTargets holds the names of the target Secrets that can't be read.
 	unreadableTargets map[string]bool
+	// strictTargets holds the names of the target Secrets that only accept data with the
+	// key tls.crt, like a Secret of the type kubernetes.io/tls. A dry run is rejected too.
+	strictTargets map[string]bool
 	// failingWrites holds the names of the target Secrets whose writes fail although a
 	// dry run of them succeeds.
 	failingWrites map[string]bool
@@ -105,7 +108,7 @@ func newTestEnv(objects ...client.Object) *testEnv {
 	Expect(appsv1.AddToScheme(scheme)).To(Succeed())
 	Expect(v1beta1.AddToScheme(scheme)).To(Succeed())
 
-	env := &testEnv{ctx: context.Background(), infisical: server, unwritableTargets: map[string]bool{}, unreadableTargets: map[string]bool{}, failingWrites: map[string]bool{}}
+	env := &testEnv{ctx: context.Background(), infisical: server, unwritableTargets: map[string]bool{}, unreadableTargets: map[string]bool{}, strictTargets: map[string]bool{}, failingWrites: map[string]bool{}}
 
 	beforeWrite := func(obj client.Object, dryRun bool) error {
 		if _, isSecret := obj.(*corev1.Secret); !isSecret {
@@ -113,6 +116,9 @@ func newTestEnv(objects ...client.Object) *testEnv {
 		}
 		if env.unwritableTargets[obj.GetName()] || (!dryRun && env.failingWrites[obj.GetName()]) {
 			return fmt.Errorf("secrets %q is forbidden", obj.GetName())
+		}
+		if secret := obj.(*corev1.Secret); env.strictTargets[secret.Name] && len(secret.Data) > 0 && secret.Data[corev1.TLSCertKey] == nil {
+			return fmt.Errorf("secrets %q is invalid: data[tls.crt]: Required value", secret.Name)
 		}
 		if _, labelled := obj.GetLabels()[env.requiredSecretLabel]; env.requiredSecretLabel != "" && !labelled {
 			return fmt.Errorf("secrets %q is denied by a policy: label %q is required", obj.GetName(), env.requiredSecretLabel)
@@ -794,6 +800,42 @@ var _ = Describe("SyncLease", func() {
 			synced := env.mustSync(valid)
 
 			Expect(env.secret("shared").Data).To(Equal(env.credentials(synced.Status.Lease.ID)))
+		})
+
+		It("writes no target and revokes the lease when a target rejects the credentials", func() {
+			env := newTestEnv(autoReloadDeployment("api", "api-credentials"))
+			leaseCRD := env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("tls-credentials")})
+			env.strictTargets["tls-credentials"] = true
+
+			synced, err := env.sync(leaseCRD)
+
+			Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
+			Expect(err).To(MatchError(ContainSubstring("unable to write target default/tls-credentials")))
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
+			Expect(env.leaseIDs()).To(BeEmpty())
+			Expect(synced.Status.Lease).To(BeNil())
+			Expect(env.secretExists("api-credentials")).To(BeFalse())
+			Expect(env.deployedVersion("api", "api-credentials")).To(BeEmpty())
+		})
+
+		It("keeps and renews the lease in use when a target rejects the credentials of a new one", func() {
+			env := newTestEnv()
+			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("api-credentials"), target("tls-credentials")}))
+			Expect(env.client.Delete(env.ctx, env.secret("tls-credentials"))).To(Succeed())
+			env.strictTargets["tls-credentials"] = true
+			env.ageLease(leaseCRD, 55*time.Minute, 5*time.Minute)
+
+			nextCheckAfter, err := env.handler.SyncLease(env.ctx, env.get(leaseCRD))
+
+			Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
+			Expect(nextCheckAfter).To(BeNumerically(">", 0))
+			// The lease created for the replacement is revoked, the one in use is renewed.
+			Expect(env.leaseIDs()).To(Equal([]string{leaseCRD.Status.Lease.ID}))
+			Expect(env.countLeaseRequests("renew")).To(Equal(1))
+			synced := env.get(leaseCRD)
+			Expect(synced.Status.Lease.ID).To(Equal(leaseCRD.Status.Lease.ID))
+			Expect(synced.Status.Lease.LastRenewedAt).NotTo(BeNil())
+			Expect(env.secret("api-credentials").Data).To(Equal(env.credentials(leaseCRD.Status.Lease.ID)))
 		})
 
 		It("doesn't create a lease for an immutable target", func() {

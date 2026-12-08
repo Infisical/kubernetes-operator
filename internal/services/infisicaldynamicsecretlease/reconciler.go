@@ -186,16 +186,23 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 
 	// A new lease is only created once every target can be written. Otherwise each retry
 	// would create another lease for as long as a target can't be written.
-	if err := r.checkTargetsWritable(ctx, leaseCRD, targets); err != nil {
+	err = r.checkTargetsWritable(ctx, leaseCRD, targets)
+	if err != nil {
 		err = fmt.Errorf("a new lease is needed (%s), but isn't created, because %w: %w", reason, ErrTargetsUnavailable, err)
-		if renewalRefused {
-			return "", err
-		}
-		return "", errors.Join(err, r.keepLeaseAlive(ctx, restClient, leaseCRD, now))
 	}
 
-	r.logger.Info("Replacing the lease", "reason", reason)
-	return r.replaceLease(ctx, restClient, leaseCRD)
+	version := ""
+	if err == nil {
+		r.logger.Info("Replacing the lease", "reason", reason)
+		version, err = r.replaceLease(ctx, restClient, leaseCRD)
+	}
+
+	// The lease in use stays the current one when the targets can't take a new one, so it
+	// is renewed, unless Infisical has just refused that.
+	if errors.Is(err, ErrTargetsUnavailable) && !renewalRefused {
+		err = errors.Join(err, r.keepLeaseAlive(ctx, restClient, leaseCRD, now))
+	}
+	return version, err
 }
 
 // settleUnwrittenLease deals with a lease that is recorded as never written to a target,
@@ -417,12 +424,22 @@ func (r *InfisicalDynamicSecretLeaseReconciler) replaceLease(ctx context.Context
 	if err == nil {
 		version := drift.DesiredState{Data: credentials}.Etag()
 
-		var written int
-		written, err = r.writeTargets(ctx, leaseCRD, credentials, version)
-		if written > 0 {
-			// The lease is kept even when some targets failed: the targets that were written
-			// would otherwise hold revoked credentials. The next reconcile replaces it.
-			return version, err
+		// Whether a target accepts the credentials is only known now that they exist: a
+		// Secret of the type kubernetes.io/tls, for example, rejects data without its
+		// keys. Checked for every target before any of them is written, so a target
+		// that can never be written doesn't leave the others on a lease that the next
+		// retry replaces again, with one more lease left behind by every retry.
+		if _, err = r.writeTargets(ctx, leaseCRD, credentials, version, true); err != nil {
+			err = fmt.Errorf("lease %s isn't written to any target, because %w: %w", leaseCRD.Status.Lease.ID, ErrTargetsUnavailable, err)
+		} else {
+			var written int
+			written, err = r.writeTargets(ctx, leaseCRD, credentials, version, false)
+			if written > 0 {
+				// The lease is kept even when some targets failed: the targets that were
+				// written would otherwise hold revoked credentials. The next reconcile
+				// replaces it.
+				return version, err
+			}
 		}
 	}
 
@@ -565,18 +582,19 @@ func (r *InfisicalDynamicSecretLeaseReconciler) saveStatus(ctx context.Context, 
 // writeTargets writes the credentials of the current lease to every target and returns
 // how many targets were written. It carries on after a target fails, so that one target
 // that can't be written doesn't keep the others on the lease that is being replaced.
-func (r *InfisicalDynamicSecretLeaseReconciler) writeTargets(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, credentials map[string][]byte, version string) (int, error) {
+// With dryRun, the API server only checks the writes and stores nothing.
+func (r *InfisicalDynamicSecretLeaseReconciler) writeTargets(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, credentials map[string][]byte, version string, dryRun bool) (int, error) {
 	var errs []error
 	written := 0
 
 	for _, target := range leaseCRD.Spec.Targets {
-		if err := r.writeTarget(ctx, leaseCRD, target, credentials, version); err != nil {
+		if err := r.writeTarget(ctx, leaseCRD, target, credentials, version, dryRun); err != nil {
 			errs = append(errs, fmt.Errorf("unable to write target %s: %w", targetName(target), err))
 			continue
 		}
 		written++
 
-		if !leaseCRD.Status.Lease.Written {
+		if !dryRun && !leaseCRD.Status.Lease.Written {
 			// Recorded as soon as one target holds the lease. When it can't be saved now,
 			// it is saved with the rest of the status at the end of the reconcile.
 			err := r.saveStatus(context.WithoutCancel(ctx), leaseCRD, func(status *v1beta1.InfisicalDynamicSecretLeaseStatus) {
@@ -594,10 +612,17 @@ func (r *InfisicalDynamicSecretLeaseReconciler) writeTargets(ctx context.Context
 // writeTarget creates or updates a target Secret so it holds the credentials of the
 // current lease. The target is read again, so the update can't conflict with a copy that
 // was read before the lease was created.
-func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget, credentials map[string][]byte, version string) error {
+func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, target v1beta1.LeaseTarget, credentials map[string][]byte, version string, dryRun bool) error {
 	existing, found, err := r.getTarget(ctx, target)
 	if err != nil {
 		return err
+	}
+
+	var createOptions []client.CreateOption
+	var updateOptions []client.UpdateOption
+	if dryRun {
+		createOptions = append(createOptions, client.DryRunAll)
+		updateOptions = append(updateOptions, client.DryRunAll)
 	}
 
 	labels, annotations := r.targetMetadata(leaseCRD, target, existing, leaseCRD.Status.Lease.ID, version)
@@ -608,7 +633,7 @@ func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context,
 			return err
 		}
 
-		if err := r.Client.Create(ctx, secret); err != nil {
+		if err := r.Client.Create(ctx, secret, createOptions...); err != nil {
 			return fmt.Errorf("failed to create secret: %w", err)
 		}
 		return nil
@@ -617,7 +642,7 @@ func (r *InfisicalDynamicSecretLeaseReconciler) writeTarget(ctx context.Context,
 	existing.Labels = labels
 	existing.Annotations = annotations
 	existing.Data = credentials
-	if err := r.Client.Update(ctx, existing); err != nil {
+	if err := r.Client.Update(ctx, existing, updateOptions...); err != nil {
 		return fmt.Errorf("failed to update secret: %w", err)
 	}
 	return nil

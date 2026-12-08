@@ -37,7 +37,11 @@ func respondWith(status int, headers map[string]string, body string) *resty.Clie
 func newFakeInfisical() (*fakeinfisical.Server, *resty.Client) {
 	server := fakeinfisical.New([]string{projectID}, []string{environment})
 	DeferCleanup(server.Close)
-	return server, resty.New().SetBaseURL(server.URL)
+	return server, newClient(server)
+}
+
+func newClient(server *fakeinfisical.Server) *resty.Client {
+	return resty.New().SetBaseURL(server.URL)
 }
 
 var _ = Describe("ListSecrets", func() {

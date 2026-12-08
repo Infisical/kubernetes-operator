@@ -30,7 +30,8 @@ func TestE2E(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
-	testInfra = infra.New().WithNodeJSApi().WithNetwork(operator.KindNetwork).MustStart()
+	// Dynamic secrets are a licensed feature, which InfisicalDynamicSecretLease needs.
+	testInfra = infra.New().WithNodeJSApi().WithEEFeatures("dynamicSecret").WithNetwork(operator.KindNetwork).MustStart()
 
 	var err error
 	testManager, err = operator.Install(operator.InstallOpts{

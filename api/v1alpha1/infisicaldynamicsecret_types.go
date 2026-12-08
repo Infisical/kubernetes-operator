@@ -30,7 +30,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-type InfisicalDynamicSecretLease struct {
+// Not named InfisicalDynamicSecretLease: controller-gen would add a struct of that name
+// to the v1beta1 CRD of that kind as its v1alpha1 version.
+
+type DynamicSecretLease struct {
 	ID                string      `json:"id"`
 	Version           int64       `json:"version"`
 	CreationTimestamp metav1.Time `json:"creationTimestamp"`
@@ -92,8 +95,8 @@ type InfisicalDynamicSecretSpec struct {
 type InfisicalDynamicSecretStatus struct {
 	Conditions []metav1.Condition `json:"conditions"`
 
-	Lease           *InfisicalDynamicSecretLease `json:"lease,omitempty"`
-	DynamicSecretID string                       `json:"dynamicSecretId,omitempty"`
+	Lease           *DynamicSecretLease `json:"lease,omitempty"`
+	DynamicSecretID string              `json:"dynamicSecretId,omitempty"`
 	// The MaxTTL can be null, if it's null, there's no max TTL and we should never have to renew.
 	MaxTTL string `json:"maxTTL,omitempty"`
 }

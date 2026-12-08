@@ -29,3 +29,27 @@ func FindProjectBySlug(httpClient *resty.Client, slug string) (model.Project, er
 
 	return project, nil
 }
+
+// FindProjectByID returns the project with the given ID.
+func FindProjectByID(httpClient *resty.Client, projectID string) (model.Project, error) {
+	var result struct {
+		Project model.Project `json:"project"`
+	}
+	response, err := httpClient.
+		R().
+		SetResult(&result).
+		Get(fmt.Sprintf("/api/v1/projects/%s", url.PathEscape(projectID)))
+	if err != nil {
+		return model.Project{}, fmt.Errorf("failed to find project by ID: %w", err)
+	}
+
+	if response.StatusCode() == http.StatusNotFound {
+		return model.Project{}, fmt.Errorf("project with ID %q not found", projectID)
+	}
+
+	if err := checkResponse(response, "find project by ID"); err != nil {
+		return model.Project{}, err
+	}
+
+	return result.Project, nil
+}

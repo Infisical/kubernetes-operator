@@ -781,6 +781,21 @@ var _ = Describe("SyncLease", func() {
 			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
 		})
 
+		It("doesn't leave a target to an older resource with an invalid spec", func() {
+			env := newTestEnv()
+			env.createLeaseCRD([]v1beta1.LeaseTarget{target("shared")}, func(leaseCRD *v1beta1.InfisicalDynamicSecretLease) {
+				leaseCRD.Name = "a-lease"
+				leaseCRD.Spec.DynamicSecret.Name = ""
+			})
+			valid := env.createLeaseCRD([]v1beta1.LeaseTarget{target("shared")}, func(leaseCRD *v1beta1.InfisicalDynamicSecretLease) {
+				leaseCRD.Name = "b-lease"
+			})
+
+			synced := env.mustSync(valid)
+
+			Expect(env.secret("shared").Data).To(Equal(env.credentials(synced.Status.Lease.ID)))
+		})
+
 		It("doesn't create a lease for an immutable target", func() {
 			env := newTestEnv(&corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: namespace},

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	corev1 "k8s.io/api/core/v1"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -33,9 +32,6 @@ const (
 	// dynamicSecretLeaseAuthIndex indexes InfisicalDynamicSecretLeases by the namespace/name
 	// of the InfisicalAuth they use, after defaulting.
 	dynamicSecretLeaseAuthIndex = ".spec.infisicalAuthRef"
-	// dynamicSecretLeaseTargetIndex indexes InfisicalDynamicSecretLeases by the
-	// namespace/name of the Secrets they write to.
-	dynamicSecretLeaseTargetIndex = ".spec.targets"
 
 	// dynamicSecretLeaseRevocationGracePeriod bounds how long the deletion of an
 	// InfisicalDynamicSecretLease waits for its lease to be revoked in Infisical. After
@@ -188,13 +184,8 @@ func (r *InfisicalDynamicSecretLeaseReconciler) reconcileDelete(
 }
 
 func (r *InfisicalDynamicSecretLeaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	ctx := context.Background()
-	indexer := mgr.GetFieldIndexer()
-	if err := indexer.IndexField(ctx, &secretsv1beta1.InfisicalDynamicSecretLease{}, dynamicSecretLeaseAuthIndex, indexDynamicSecretLeaseByAuth); err != nil {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &secretsv1beta1.InfisicalDynamicSecretLease{}, dynamicSecretLeaseAuthIndex, indexDynamicSecretLeaseByAuth); err != nil {
 		return fmt.Errorf("unable to index InfisicalDynamicSecretLease by InfisicalAuth: %w", err)
-	}
-	if err := indexer.IndexField(ctx, &secretsv1beta1.InfisicalDynamicSecretLease{}, dynamicSecretLeaseTargetIndex, indexDynamicSecretLeaseByTarget); err != nil {
-		return fmt.Errorf("unable to index InfisicalDynamicSecretLease by target: %w", err)
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
@@ -207,34 +198,18 @@ func (r *InfisicalDynamicSecretLeaseReconciler) SetupWithManager(mgr ctrl.Manage
 			predicate.AnnotationChangedPredicate{},
 			predicate.LabelChangedPredicate{},
 		))).
-		// A target that was deleted or edited by hand needs a new lease right away, not
-		// only at the next check of the lease. The operator's own writes pass here too:
-		// the reconcile they cause finds every target in order and changes nothing.
-		Watches(
-			&corev1.Secret{},
-			handler.EnqueueRequestsFromMapFunc(r.FindDynamicSecretLeasesReferencingTarget),
-			builder.WithPredicates(secretDataChangedPredicate()),
-		).
 		Watches(&secretsv1beta1.InfisicalAuth{}, handler.EnqueueRequestsFromMapFunc(r.FindDynamicSecretLeasesReferencingAuth)).
 		Complete(r)
-}
-
-// FindDynamicSecretLeasesReferencingTarget returns the InfisicalDynamicSecretLeases that
-// write to the Secret.
-func (r *InfisicalDynamicSecretLeaseReconciler) FindDynamicSecretLeasesReferencingTarget(ctx context.Context, obj client.Object) []reconcile.Request {
-	return r.findDynamicSecretLeases(ctx, dynamicSecretLeaseTargetIndex, client.ObjectKeyFromObject(obj).String())
 }
 
 // FindDynamicSecretLeasesReferencingAuth returns the InfisicalDynamicSecretLeases that use the
 // InfisicalAuth, including the ones without an explicit auth ref when it is the default InfisicalAuth.
 func (r *InfisicalDynamicSecretLeaseReconciler) FindDynamicSecretLeasesReferencingAuth(ctx context.Context, obj client.Object) []reconcile.Request {
-	return r.findDynamicSecretLeases(ctx, dynamicSecretLeaseAuthIndex, client.ObjectKeyFromObject(obj).String())
-}
+	key := client.ObjectKeyFromObject(obj).String()
 
-func (r *InfisicalDynamicSecretLeaseReconciler) findDynamicSecretLeases(ctx context.Context, index, key string) []reconcile.Request {
 	var leaseList secretsv1beta1.InfisicalDynamicSecretLeaseList
-	if err := r.List(ctx, &leaseList, client.MatchingFields{index: key}, client.UnsafeDisableDeepCopy); err != nil {
-		r.BaseLogger.Error(err, "Unable to list InfisicalDynamicSecretLeases", "index", index, "key", key)
+	if err := r.List(ctx, &leaseList, client.MatchingFields{dynamicSecretLeaseAuthIndex: key}, client.UnsafeDisableDeepCopy); err != nil {
+		r.BaseLogger.Error(err, "Unable to list InfisicalDynamicSecretLeases", "index", dynamicSecretLeaseAuthIndex, "key", key)
 		return nil
 	}
 
@@ -243,19 +218,6 @@ func (r *InfisicalDynamicSecretLeaseReconciler) findDynamicSecretLeases(ctx cont
 		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&leaseList.Items[i])})
 	}
 	return requests
-}
-
-func indexDynamicSecretLeaseByTarget(obj client.Object) []string {
-	leaseCRD, ok := obj.(*secretsv1beta1.InfisicalDynamicSecretLease)
-	if !ok {
-		return nil
-	}
-
-	keys := make([]string, 0, len(leaseCRD.Spec.Targets))
-	for _, target := range leaseCRD.Spec.Targets {
-		keys = append(keys, types.NamespacedName{Namespace: target.Namespace, Name: target.Name}.String())
-	}
-	return keys
 }
 
 func indexDynamicSecretLeaseByAuth(obj client.Object) []string {

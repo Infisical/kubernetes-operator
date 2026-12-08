@@ -266,6 +266,12 @@ func (r *InfisicalDynamicSecretLeaseReconciler) targetsClaimedByOthers(ctx conte
 		if client.ObjectKeyFromObject(other) == client.ObjectKeyFromObject(leaseCRD) || !other.DeletionTimestamp.IsZero() || !isOlder(other, leaseCRD) {
 			continue
 		}
+		// A resource with an invalid spec never writes its targets, so it can't claim them.
+		// Otherwise a resource in another namespace could block a target it isn't allowed
+		// to write when namespace isolation is on.
+		if r.Validate(other) != nil {
+			continue
+		}
 		for _, target := range other.Spec.Targets {
 			if name := targetName(target); own[name] {
 				claimed[name] = client.ObjectKeyFromObject(other)

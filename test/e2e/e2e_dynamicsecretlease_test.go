@@ -221,8 +221,7 @@ var _ = Describe("InfisicalDynamicSecretLease", Ordered, ContinueOnFailure, func
 
 			Expect(k.Delete(ctx, getSecret("e2e-lease-basic-worker"))).To(Succeed())
 
-			// The operator watches its targets, so it doesn't wait for the next check of the
-			// lease, which could be five minutes away.
+			// The operator notices on its next check of the lease, at most five minutes later.
 			var newLease *secretsv1beta1.DynamicSecretLeaseStatus
 			Eventually(func(g Gomega) {
 				newLease = getLease("e2e-lease-basic").Status.Lease
@@ -234,7 +233,7 @@ var _ = Describe("InfisicalDynamicSecretLease", Ordered, ContinueOnFailure, func
 					g.Expect(k.Get(ctx, types.NamespacedName{Name: name, Namespace: testNamespace}, &secret)).To(Succeed())
 					g.Expect(secret.Annotations).To(HaveKeyWithValue(leaseIDAnnotation, newLease.ID))
 				}
-			}).WithTimeout(30 * time.Second).WithPolling(pollInterval).Should(Succeed())
+			}).WithTimeout(6 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
 			expectSynced("e2e-lease-basic")
 
 			newUser := expectWorkingCredentials("e2e-lease-basic-api", newLease.ID)

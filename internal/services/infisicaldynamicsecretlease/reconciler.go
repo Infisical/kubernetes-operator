@@ -172,11 +172,19 @@ func (r *InfisicalDynamicSecretLeaseReconciler) EnsureLease(ctx context.Context,
 	renewalRefused := false
 	if reason == "" && renewalDue(leaseCRD.Status.Lease, randomRenewalThresholdPercent(), now) {
 		err := r.renewLease(ctx, restClient, leaseCRD)
-		if errors.Is(err, api.ErrLeaseNotRenewable) {
+		switch {
+		case errors.Is(err, api.ErrLeaseNotRenewable):
 			r.logger.Info("Infisical refused to renew the lease", "leaseId", leaseCRD.Status.Lease.ID, "error", err.Error())
 			reason, renewalRefused = "the lease can no longer be renewed", true
-		} else if err != nil {
+		case err != nil:
 			return "", fmt.Errorf("unable to renew lease %s: %w", leaseCRD.Status.Lease.ID, err)
+		default:
+			// A target can be deleted or edited while Infisical renews the lease, so they are
+			// read again. Workloads must not be redeployed on a target that is gone.
+			if targets, err = r.getTargets(ctx, leaseCRD); err != nil {
+				return "", fmt.Errorf("unable to check the lease, because %w: %w", ErrTargetsUnavailable, err)
+			}
+			reason = r.replacementReason(leaseCRD, targets, now)
 		}
 	}
 

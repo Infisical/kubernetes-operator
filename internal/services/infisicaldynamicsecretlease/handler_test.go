@@ -67,6 +67,9 @@ type testEnv struct {
 	// strictTargets holds the names of the target Secrets that only accept data with the
 	// key tls.crt, like a Secret of the type kubernetes.io/tls. A dry run is rejected too.
 	strictTargets map[string]bool
+	// afterRenewal, when set, runs once after the lease was renewed in Infisical, when
+	// the renewal is saved to the status.
+	afterRenewal func()
 	// failingWrites holds the names of the target Secrets whose writes fail although a
 	// dry run of them succeeds.
 	failingWrites map[string]bool
@@ -131,6 +134,15 @@ func newTestEnv(objects ...client.Object) *testEnv {
 		WithObjects(append(objects, connection, infisicalAuth)...).
 		WithStatusSubresource(&v1beta1.InfisicalDynamicSecretLease{}).
 		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				leaseCRD, isLease := obj.(*v1beta1.InfisicalDynamicSecretLease)
+				if isLease && env.afterRenewal != nil && leaseCRD.Status.Lease != nil && leaseCRD.Status.Lease.LastRenewedAt != nil {
+					hook := env.afterRenewal
+					env.afterRenewal = nil
+					hook()
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, isSecret := obj.(*corev1.Secret); isSecret && env.unreadableTargets[key.Name] {
 					return fmt.Errorf("secrets %q is forbidden", key.Name)
@@ -454,6 +466,23 @@ var _ = Describe("SyncLease", func() {
 			env.mustSync(leaseCRD)
 
 			Expect(env.infisical.Leases()[0].ExpireAt).To(BeTemporally("==", expiryBefore.Add(30*time.Minute)))
+		})
+
+		It("replaces the lease when a target is deleted while it is renewed, before redeploying workloads", func() {
+			env := newTestEnv(autoReloadDeployment("app", "credentials"))
+			leaseCRD := env.mustSync(env.createLeaseCRD([]v1beta1.LeaseTarget{target("credentials")}))
+			closeToExpiry(env, leaseCRD)
+			env.afterRenewal = func() {
+				Expect(env.client.Delete(env.ctx, env.secret("credentials"))).To(Succeed())
+			}
+
+			synced := env.mustSync(leaseCRD)
+
+			Expect(env.countLeaseRequests("renew")).To(Equal(1))
+			Expect(synced.Status.Lease.ID).NotTo(Equal(leaseCRD.Status.Lease.ID))
+			Expect(env.secret("credentials").Data).To(Equal(env.credentials(synced.Status.Lease.ID)))
+			// The workload runs on the credentials of the target that exists.
+			Expect(env.deployedVersion("app", "credentials")).To(Equal(env.secret("credentials").Annotations[constants.SECRET_VERSION_ANNOTATION]))
 		})
 
 		It("replaces the lease when Infisical refuses to renew it", func() {

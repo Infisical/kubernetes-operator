@@ -143,7 +143,6 @@ func (r *InfisicalSecretReconciler) createInfisicalManagedKubeResource(ctx conte
 			secretKeyValue[secret.Key] = model.SecretTemplateOptions{
 				Value:      secret.Value,
 				SecretPath: secret.SecretPath,
-				Tags:       secret.Tags,
 			}
 		}
 
@@ -424,7 +423,6 @@ func (r *InfisicalSecretReconciler) updateInfisicalManagedKubeSecret(ctx context
 			secretKeyValue[secret.Key] = model.SecretTemplateOptions{
 				Value:      secret.Value,
 				SecretPath: secret.SecretPath,
-				Tags:       secret.Tags,
 			}
 		}
 
@@ -492,7 +490,6 @@ func (r *InfisicalSecretReconciler) updateInfisicalManagedConfigMap(ctx context.
 			secretKeyValue[secret.Key] = model.SecretTemplateOptions{
 				Value:      secret.Value,
 				SecretPath: secret.SecretPath,
-				Tags:       secret.Tags,
 			}
 		}
 

@@ -19,18 +19,16 @@ type LdapIdentityDetails struct {
 }
 
 type SingleEnvironmentVariable struct {
-	Key        string   `json:"key"`
-	Value      string   `json:"value"`
-	SecretPath string   `json:"secretPath"`
-	Type       string   `json:"type"`
-	ID         string   `json:"id"`
-	Tags       []string `json:"tags"`
+	Key        string `json:"key"`
+	Value      string `json:"value"`
+	SecretPath string `json:"secretPath"`
+	Type       string `json:"type"`
+	ID         string `json:"id"`
 }
 
 type SecretTemplateOptions struct {
-	Value      string   `json:"value"`
-	SecretPath string   `json:"secretPath"`
-	Tags       []string `json:"tags"` // tag slugs
+	Value      string `json:"value"`
+	SecretPath string `json:"secretPath"`
 }
 
 type V1TemplateOptions struct {

@@ -43,3 +43,7 @@ func (c *ResourceCache[V]) Cleanup() {
 func ProjectBySlugCacheKey(authNamespace, authName, slug string) string {
 	return fmt.Sprintf("project_by_slug_%s/%s/%s", authNamespace, authName, slug)
 }
+
+func ProjectByIDCacheKey(authNamespace, authName, projectID string) string {
+	return fmt.Sprintf("project_by_id_%s/%s/%s", authNamespace, authName, projectID)
+}

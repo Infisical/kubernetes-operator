@@ -31,7 +31,7 @@ controllerManager:
       readOnlyRootFilesystem: true
     image:
       repository: infisical/kubernetes-operator
-      tag: v0.11.20
+      tag: v0.11.21
     resources:
       limits:
         cpu: 500m
@@ -73,7 +73,7 @@ scopedRBAC: false
 # @type: boolean
 namespaceIsolation: false
 
-# -- Max concurrent reconciles for each of InfisicalStaticSecret and InfisicalStaticSecretPush. Must be at least 1.
+# -- Max concurrent reconciles for each of InfisicalStaticSecret, InfisicalStaticSecretPush and InfisicalDynamicSecretLease. Must be at least 1.
 maxConcurrency: 1
 
 installCRDs: true

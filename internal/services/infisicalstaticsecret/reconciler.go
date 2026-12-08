@@ -2,10 +2,7 @@ package infisicalstaticsecret
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"sort"
-	"strings"
 
 	"github.com/Infisical/infisical/k8-operator/api/v1alpha1"
 	"github.com/Infisical/infisical/k8-operator/api/v1beta1"
@@ -16,10 +13,10 @@ import (
 	templatev1 "github.com/Infisical/infisical/k8-operator/internal/template/v1"
 	"github.com/Infisical/infisical/k8-operator/internal/util"
 	"github.com/Infisical/infisical/k8-operator/internal/util/drift"
+	"github.com/Infisical/infisical/k8-operator/internal/util/kubetarget"
 
 	"github.com/go-logr/logr"
 	"github.com/go-resty/resty/v2"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8Errors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,111 +28,8 @@ import (
 )
 
 const (
-	AutoReloadAnnotation = "secrets.infisical.com/auto-reload"
+	AutoReloadAnnotation = kubetarget.AutoReloadAnnotation
 )
-
-var systemAnnotationPrefixes = []string{"kubectl.kubernetes.io/", "kubernetes.io/", "k8s.io/", "helm.sh/"}
-
-func isSystemAnnotation(key string) bool {
-	for _, prefix := range systemAnnotationPrefixes {
-		if strings.HasPrefix(key, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func parseManagedKeys(value string) map[string]bool {
-	keys := make(map[string]bool)
-	if value == "" {
-		return keys
-	}
-	for _, k := range strings.Split(value, ",") {
-		k = strings.TrimSpace(k)
-		if k != "" {
-			keys[k] = true
-		}
-	}
-	return keys
-}
-
-func formatManagedKeys(keys map[string]bool) string {
-	if len(keys) == 0 {
-		return ""
-	}
-	sorted := make([]string, 0, len(keys))
-	for k := range keys {
-		sorted = append(sorted, k)
-	}
-	sort.Strings(sorted)
-	return strings.Join(sorted, ",")
-}
-
-// computeTargetMetadata determines the labels and annotations to apply to a managed resource.
-// When target.Metadata is set, those values are injected directly.
-// Otherwise, labels and annotations are merged from the owner CRD with tracking for cleanup.
-func computeTargetMetadata(owner metav1.Object, target v1beta1.SecretTarget, existingAnnotations, existingLabels map[string]string) (labels, annotations map[string]string) {
-	if target.Metadata != nil {
-		labels = make(map[string]string, len(target.Metadata.Labels))
-		for k, v := range target.Metadata.Labels {
-			labels[k] = v
-		}
-
-		annotations = make(map[string]string)
-		for k, v := range existingAnnotations {
-			if isSystemAnnotation(k) || k == constants.SECRET_VERSION_ANNOTATION {
-				annotations[k] = v
-			}
-		}
-		for k, v := range target.Metadata.Annotations {
-			annotations[k] = v
-		}
-		return labels, annotations
-	}
-
-	// Merge from owner CRD with tracking
-	previouslyManagedLabels := parseManagedKeys(existingAnnotations[constants.MANAGED_LABELS_ANNOTATION])
-	previouslyManagedAnnotations := parseManagedKeys(existingAnnotations[constants.MANAGED_ANNOTATIONS_ANNOTATION])
-
-	labels = make(map[string]string)
-	for k, v := range existingLabels {
-		if !previouslyManagedLabels[k] {
-			labels[k] = v
-		}
-	}
-	for k, v := range owner.GetLabels() {
-		labels[k] = v
-	}
-
-	annotations = make(map[string]string)
-	for k, v := range existingAnnotations {
-		if isSystemAnnotation(k) || k == constants.SECRET_VERSION_ANNOTATION || k == constants.MANAGED_LABELS_ANNOTATION || k == constants.MANAGED_ANNOTATIONS_ANNOTATION {
-			annotations[k] = v
-		} else if !previouslyManagedAnnotations[k] {
-			annotations[k] = v
-		}
-	}
-	for k, v := range owner.GetAnnotations() {
-		if !isSystemAnnotation(k) {
-			annotations[k] = v
-		}
-	}
-
-	currentLabelKeys := make(map[string]bool)
-	for k := range owner.GetLabels() {
-		currentLabelKeys[k] = true
-	}
-	currentAnnotationKeys := make(map[string]bool)
-	for k := range owner.GetAnnotations() {
-		if !isSystemAnnotation(k) {
-			currentAnnotationKeys[k] = true
-		}
-	}
-	annotations[constants.MANAGED_LABELS_ANNOTATION] = formatManagedKeys(currentLabelKeys)
-	annotations[constants.MANAGED_ANNOTATIONS_ANNOTATION] = formatManagedKeys(currentAnnotationKeys)
-
-	return labels, annotations
-}
 
 // adoptFromInfisicalSecret drops owner references held by an InfisicalSecret so the
 // target survives that CRD's deletion, and takes ownership when the policy is Owner.
@@ -372,7 +266,7 @@ func (r *InfisicalStaticSecretReconciler) SyncKubeSecret(ctx context.Context, ow
 
 	// On a not-found the fetched object is still zero-valued, so this merges
 	// against nil metadata exactly as a freshly created target should.
-	labels, annotations := computeTargetMetadata(owner, target, existingSecret.Annotations, existingSecret.Labels)
+	labels, annotations := kubetarget.ComputeMetadata(owner, target.Metadata, existingSecret.Annotations, existingSecret.Labels)
 	desired := drift.DesiredState{Data: data, Labels: labels, Annotations: annotations}
 	newEtag := desired.Etag()
 	desired.Annotations[constants.SECRET_VERSION_ANNOTATION] = newEtag
@@ -438,7 +332,7 @@ func (r *InfisicalStaticSecretReconciler) SyncKubeConfigMap(ctx context.Context,
 
 	// On a not-found the fetched object is still zero-valued, so this merges
 	// against nil metadata exactly as a freshly created target should.
-	labels, annotations := computeTargetMetadata(owner, target, existingConfigMap.Annotations, existingConfigMap.Labels)
+	labels, annotations := kubetarget.ComputeMetadata(owner, target.Metadata, existingConfigMap.Annotations, existingConfigMap.Labels)
 	desired := drift.DesiredState{Data: data, Labels: labels, Annotations: annotations}
 	newEtag := desired.Etag()
 	desired.Annotations[constants.SECRET_VERSION_ANNOTATION] = newEtag
@@ -496,198 +390,19 @@ func (r *InfisicalStaticSecretReconciler) SyncKubeConfigMap(ctx context.Context,
 // of them were updated and so redeployed. Workloads already at the etag or failing to update are
 // not redeployed.
 func (r *InfisicalStaticSecretReconciler) PropagateSecretToWorkloads(ctx context.Context, target v1beta1.SecretTarget, etag string) (int, int, error) {
-	annotationKey := util.ComputeManagedSecretAnnotation(target.Name)
-
-	workloads, err := r.listWorkloadsConsumingTarget(ctx, target)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	// Prevents one workload from stopping our operator from updating all others
-	var errs []error
-	redeployed := 0
-	for _, workload := range workloads {
-		updated, err := r.updateWorkloadAnnotations(ctx, workload, annotationKey, etag)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("failed to reconcile workload. Kind: %q, Name: %q", workload.kind, workload.name))
-		} else if updated {
-			redeployed++
-		}
-	}
-
-	return len(workloads), redeployed, errors.Join(errs...)
+	return kubetarget.PropagateToWorkloads(ctx, r.Client, targetRef(target), etag)
 }
 
 // CountAutoReloadWorkloads returns how many workloads opted into auto-reload consume the targets.
 // A workload consuming several targets is counted once.
 func (r *InfisicalStaticSecretReconciler) CountAutoReloadWorkloads(ctx context.Context, targets []v1beta1.SecretTarget) (int, error) {
-	workloads := make(map[string]bool)
+	refs := make([]kubetarget.Ref, 0, len(targets))
 	for _, target := range targets {
-		consuming, err := r.listWorkloadsConsumingTarget(ctx, target)
-		if err != nil {
-			return 0, err
-		}
-		for _, workload := range consuming {
-			workloads[workload.kind+"/"+target.Namespace+"/"+workload.name] = true
-		}
+		refs = append(refs, targetRef(target))
 	}
-
-	return len(workloads), nil
+	return kubetarget.CountAutoReloadWorkloads(ctx, r.Client, refs)
 }
 
-type workloadRef struct {
-	kind string
-	name string
-	obj  client.Object
-}
-
-func (r *InfisicalStaticSecretReconciler) listWorkloadsConsumingTarget(ctx context.Context, target v1beta1.SecretTarget) ([]workloadRef, error) {
-	var workloads []workloadRef
-
-	isConsuming := isPodSpecConsumingSecret
-	if target.Kind == v1beta1.SecretTargetKindConfigMap {
-		isConsuming = isPodSpecConsumingConfigMap
-	}
-
-	deployments := &appsv1.DeploymentList{}
-	if err := r.Client.List(ctx, deployments, &client.ListOptions{Namespace: target.Namespace}); err != nil {
-		return nil, fmt.Errorf("failed to list deployments in namespace %q: %w", target.Namespace, err)
-	}
-
-	for _, deployment := range deployments.Items {
-		if deployment.Annotations[AutoReloadAnnotation] == "true" && isConsuming(deployment.Spec.Template.Spec, target.Name) {
-			workloads = append(workloads, workloadRef{kind: "Deployment", name: deployment.Name, obj: &deployment})
-		}
-	}
-
-	daemonSets := &appsv1.DaemonSetList{}
-	if err := r.Client.List(ctx, daemonSets, &client.ListOptions{Namespace: target.Namespace}); err != nil {
-		return nil, fmt.Errorf("failed to list daemonsets in namespace %q: %w", target.Namespace, err)
-	}
-
-	for _, daemonSet := range daemonSets.Items {
-		if daemonSet.Annotations[AutoReloadAnnotation] == "true" && isConsuming(daemonSet.Spec.Template.Spec, target.Name) {
-			workloads = append(workloads, workloadRef{kind: "DaemonSet", name: daemonSet.Name, obj: &daemonSet})
-		}
-	}
-
-	statefulSets := &appsv1.StatefulSetList{}
-	if err := r.Client.List(ctx, statefulSets, &client.ListOptions{Namespace: target.Namespace}); err != nil {
-		return nil, fmt.Errorf("failed to list statefulsets in namespace %q: %w", target.Namespace, err)
-	}
-
-	for _, statefulSet := range statefulSets.Items {
-		if statefulSet.Annotations[AutoReloadAnnotation] == "true" && isConsuming(statefulSet.Spec.Template.Spec, target.Name) {
-			workloads = append(workloads, workloadRef{kind: "StatefulSet", name: statefulSet.Name, obj: &statefulSet})
-		}
-	}
-
-	return workloads, nil
-}
-
-func podTemplateMeta(obj client.Object) *metav1.ObjectMeta {
-	switch o := obj.(type) {
-	case *appsv1.Deployment:
-		return &o.Spec.Template.ObjectMeta
-	case *appsv1.DaemonSet:
-		return &o.Spec.Template.ObjectMeta
-	case *appsv1.StatefulSet:
-		return &o.Spec.Template.ObjectMeta
-	default:
-		return nil
-	}
-}
-
-// updateWorkloadAnnotations patches only the etag annotations and returns whether the workload
-// was updated, which redeploys it. A merge patch carries no resourceVersion, so it never
-// conflicts when the workload is modified concurrently (e.g. by other InfisicalStaticSecrets
-// targeting it), and annotations written by others are kept.
-// An Update would conflict, and retries re-read the workload from the informer cache, which can
-// stay stale until the retries run out. The next reconcile then sees an unchanged target secret
-// and never propagates the new etag.
-func (r *InfisicalStaticSecretReconciler) updateWorkloadAnnotations(ctx context.Context, w workloadRef, annotationKey, etag string) (bool, error) {
-	templateMeta := podTemplateMeta(w.obj)
-	if templateMeta == nil {
-		return false, fmt.Errorf("unsupported workload kind %q", w.kind)
-	}
-
-	annotations := w.obj.GetAnnotations()
-	if annotations[annotationKey] == etag && templateMeta.Annotations[annotationKey] == etag {
-		return false, nil
-	}
-
-	patch := client.MergeFrom(w.obj.DeepCopyObject().(client.Object))
-
-	if annotations == nil {
-		annotations = make(map[string]string)
-	}
-	annotations[annotationKey] = etag
-	w.obj.SetAnnotations(annotations)
-
-	if templateMeta.Annotations == nil {
-		templateMeta.Annotations = make(map[string]string)
-	}
-	templateMeta.Annotations[annotationKey] = etag
-
-	if err := r.Client.Patch(ctx, w.obj, patch); err != nil {
-		return false, err
-	}
-
-	return true, nil
-}
-
-func isContainerConsumingSecret(containers []corev1.Container, secretName string) bool {
-	for _, c := range containers {
-		for _, envFrom := range c.EnvFrom {
-			if envFrom.SecretRef != nil && envFrom.SecretRef.Name == secretName {
-				return true
-			}
-		}
-		for _, env := range c.Env {
-			if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == secretName {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isPodSpecConsumingSecret(spec corev1.PodSpec, secretName string) bool {
-	if isContainerConsumingSecret(spec.Containers, secretName) || isContainerConsumingSecret(spec.InitContainers, secretName) {
-		return true
-	}
-	for _, v := range spec.Volumes {
-		if v.Secret != nil && v.Secret.SecretName == secretName {
-			return true
-		}
-	}
-	return false
-}
-
-func isContainerConsumingConfigMap(containers []corev1.Container, configMapName string) bool {
-	for _, c := range containers {
-		for _, envFrom := range c.EnvFrom {
-			if envFrom.ConfigMapRef != nil && envFrom.ConfigMapRef.Name == configMapName {
-				return true
-			}
-		}
-		for _, env := range c.Env {
-			if env.ValueFrom != nil && env.ValueFrom.ConfigMapKeyRef != nil && env.ValueFrom.ConfigMapKeyRef.Name == configMapName {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isPodSpecConsumingConfigMap(spec corev1.PodSpec, configMapName string) bool {
-	if isContainerConsumingConfigMap(spec.Containers, configMapName) || isContainerConsumingConfigMap(spec.InitContainers, configMapName) {
-		return true
-	}
-	for _, v := range spec.Volumes {
-		if v.ConfigMap != nil && v.ConfigMap.Name == configMapName {
-			return true
-		}
-	}
-	return false
+func targetRef(target v1beta1.SecretTarget) kubetarget.Ref {
+	return kubetarget.Ref{Kind: target.Kind, Namespace: target.Namespace, Name: target.Name}
 }

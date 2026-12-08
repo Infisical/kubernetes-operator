@@ -1,0 +1,33 @@
+apiVersion: secrets.infisical.com/v1beta1
+kind: InfisicalDynamicSecretLease
+metadata:
+  name: infisicaldynamicsecretlease-multiple-targets-demo
+spec:
+  infisicalAuthRef:
+    name: infisicalauth-universal-demo
+    namespace: default
+
+  leaseOptions:
+    ttl: 1h # defaults to the dynamic secret's default TTL
+    revocationPolicy: Revoke # Revoke | None, default Revoke
+
+  dynamicSecret:
+    projectSlug: <your-project-slug>
+    environmentSlug: dev
+    secretPath: /databases
+    name: <your-dynamic-secret-name>
+
+  # One lease is created, and its credentials are written to every target.
+  targets:
+    - name: api-database-credentials
+      namespace: default
+      creationPolicy: Owner
+    - name: worker-database-credentials
+      namespace: default
+      secretType: Opaque
+      creationPolicy: Orphan
+      metadata:
+        labels:
+          app: worker
+        annotations:
+          example.com/managed-by: infisical

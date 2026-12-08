@@ -91,7 +91,7 @@ func main() {
 
 	var tlsOpts []func(*tls.Config)
 	flag.IntVar(&maxConcurrency, "max-concurrency", 1,
-		"Max concurrent reconciles for each of InfisicalStaticSecret and InfisicalStaticSecretPush. Must be at least 1.")
+		"Max concurrent reconciles for each of InfisicalStaticSecret, InfisicalStaticSecretPush and InfisicalDynamicSecretLease. Must be at least 1.")
 	flag.StringVar(&namespaces, "namespaces", "", "Comma-separated list of namespaces to watch. If empty, watches all namespaces (cluster-scoped)")
 	flag.BoolVar(&namespaceIsolation, "namespace-isolation", false,
 		"If set, v1beta1 resources can only reference objects in their own namespace, including the default InfisicalAuth "+
@@ -374,6 +374,19 @@ func main() {
 		MaxConcurrentReconciles: maxConcurrency,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "InfisicalStaticSecretPush")
+		os.Exit(1)
+	}
+	if err := (&controllerv1beta1.InfisicalDynamicSecretLeaseReconciler{
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		BaseLogger:              ctrl.Log,
+		IsNamespaceScoped:       isNamespaceScoped,
+		AuthResolver:            authStrategyResolver,
+		ProjectIDCache:          projectIDCache,
+		MaxConcurrentReconciles: maxConcurrency,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "InfisicalDynamicSecretLease")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

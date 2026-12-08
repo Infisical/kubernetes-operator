@@ -11,7 +11,8 @@ import (
 	"github.com/testcontainers/testcontainers-go/network"
 )
 
-const licenseFeaturePath = "/backend/dist/ee/services/license/license-fns.mjs"
+// licenseFeaturePath is the file of the API image that holds the default of every licensed feature.
+const licenseFeaturePath = "/backend/dist/domains/platform/license/ee/services/license-policy/default-features.mjs"
 
 type Builder struct {
 	wantPostgres bool

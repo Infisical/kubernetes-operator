@@ -5,4 +5,5 @@ var (
 	IndexStaticSecretPushBySourceSecret = indexStaticSecretPushBySourceSecret
 	IndexStaticSecretPushByAuth         = indexStaticSecretPushByAuth
 	SecretDataChangedPredicate          = secretDataChangedPredicate
+	IndexDynamicSecretLeaseByAuth       = indexDynamicSecretLeaseByAuth
 )

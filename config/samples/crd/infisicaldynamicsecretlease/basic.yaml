@@ -1,0 +1,19 @@
+apiVersion: secrets.infisical.com/v1beta1
+kind: InfisicalDynamicSecretLease
+metadata:
+  name: infisicaldynamicsecretlease-demo
+spec:
+  infisicalAuthRef:
+    name: infisicalauth-universal-demo
+    namespace: default
+
+  dynamicSecret:
+    projectId: <your-project-id>
+    environmentSlug: dev
+    secretPath: /
+    name: <your-dynamic-secret-name>
+
+  targets:
+    - name: dynamic-secret-lease-demo
+      namespace: default
+      creationPolicy: Owner

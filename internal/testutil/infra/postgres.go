@@ -3,6 +3,8 @@ package infra
 import (
 	"context"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"github.com/testcontainers/testcontainers-go"
@@ -63,4 +65,33 @@ func startPostgres(ctx context.Context, networkName string) (*PostgresService, e
 		host:      host,
 		port:      port,
 	}, nil
+}
+
+// CanLogin reports whether the given role can log in to the database with a password.
+func (p *PostgresService) CanLogin(ctx context.Context, username, password string) (bool, error) {
+	// Connecting over TCP makes Postgres ask for the password, which a socket connection doesn't.
+	uri := fmt.Sprintf("postgresql://%s:%s@localhost:5432/%s", username, password, pgDB)
+	exitCode, _, err := p.container.Exec(ctx, []string{"psql", uri, "-tAc", "SELECT 1"})
+	if err != nil {
+		return false, fmt.Errorf("running psql: %w", err)
+	}
+	return exitCode == 0, nil
+}
+
+// RoleExists reports whether a role with the given name exists.
+func (p *PostgresService) RoleExists(ctx context.Context, username string) (bool, error) {
+	query := fmt.Sprintf("SELECT count(*) FROM pg_roles WHERE rolname = '%s'", username)
+	exitCode, reader, err := p.container.Exec(ctx, []string{"psql", "-U", pgUser, "-d", pgDB, "-tAc", query})
+	if err != nil {
+		return false, fmt.Errorf("running psql: %w", err)
+	}
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		return false, fmt.Errorf("reading psql output: %w", err)
+	}
+	if exitCode != 0 {
+		return false, fmt.Errorf("psql exited with %d: %s", exitCode, output)
+	}
+	// The output of Exec carries stream framing bytes before the text.
+	return strings.HasSuffix(strings.TrimSpace(string(output)), "1"), nil
 }

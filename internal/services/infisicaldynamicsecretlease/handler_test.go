@@ -755,6 +755,32 @@ var _ = Describe("SyncLease", func() {
 			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
 		})
 
+		It("leaves a target to the older resource that writes to it", func() {
+			env := newTestEnv()
+			named := func(name string) func(*v1beta1.InfisicalDynamicSecretLease) {
+				return func(leaseCRD *v1beta1.InfisicalDynamicSecretLease) { leaseCRD.Name = name }
+			}
+			// Created in the same second, so the name decides which one is the older.
+			older := env.createLeaseCRD([]v1beta1.LeaseTarget{target("shared")}, named("a-lease"))
+			newer := env.createLeaseCRD([]v1beta1.LeaseTarget{target("shared"), target("own")}, named("b-lease"))
+
+			for range 3 {
+				_, err := env.sync(newer)
+				Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
+				Expect(err).To(MatchError(ContainSubstring("unable to write target default/shared: InfisicalDynamicSecretLease default/a-lease writes to it already")))
+			}
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(BeZero())
+			Expect(env.secretExists("own")).To(BeFalse())
+
+			synced := env.mustSync(older)
+			Expect(env.secret("shared").Data).To(Equal(env.credentials(synced.Status.Lease.ID)))
+
+			// The write of the older resource doesn't make the newer one take the target over.
+			_, err := env.sync(newer)
+			Expect(err).To(MatchError(svc.ErrTargetsUnavailable))
+			Expect(env.infisical.CountRequests(createLeaseReq)).To(Equal(1))
+		})
+
 		It("doesn't create a lease for an immutable target", func() {
 			env := newTestEnv(&corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: namespace},

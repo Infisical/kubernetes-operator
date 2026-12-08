@@ -431,4 +431,20 @@ var _ = Describe("InfisicalDynamicSecretLease Controller", func() {
 			Expect(controllerv1beta1.IndexDynamicSecretLeaseByAuth(&corev1.Secret{})).To(BeNil())
 		})
 	})
+
+	Describe("finding the resources that write to a Secret", func() {
+		It("indexes a resource by its targets", func() {
+			leaseCRD := &secretsv1beta1.InfisicalDynamicSecretLease{
+				Spec: secretsv1beta1.InfisicalDynamicSecretLeaseSpec{Targets: []secretsv1beta1.LeaseTarget{
+					{Name: "api-credentials", Namespace: "apps"},
+					{Name: "worker-credentials", Namespace: "jobs"},
+				}},
+			}
+			Expect(controllerv1beta1.IndexDynamicSecretLeaseByTarget(leaseCRD)).To(Equal([]string{"apps/api-credentials", "jobs/worker-credentials"}))
+		})
+
+		It("ignores other objects", func() {
+			Expect(controllerv1beta1.IndexDynamicSecretLeaseByTarget(&corev1.Secret{})).To(BeNil())
+		})
+	})
 })

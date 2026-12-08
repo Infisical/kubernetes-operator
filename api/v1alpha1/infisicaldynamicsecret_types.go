@@ -30,9 +30,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// The struct below isn't named InfisicalDynamicSecretLease, because that is the name of
-// the v1beta1 kind and controller-gen would add it to that CRD as its v1alpha1 version.
-// This comment is kept apart from the struct so it doesn't end up in the CRD schema.
+// Not named InfisicalDynamicSecretLease: controller-gen would add a struct of that name
+// to the v1beta1 CRD of that kind as its v1alpha1 version.
 
 type DynamicSecretLease struct {
 	ID                string      `json:"id"`

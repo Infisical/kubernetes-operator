@@ -227,13 +227,61 @@ func (r *InfisicalDynamicSecretLeaseReconciler) settleUnwrittenLease(ctx context
 // any target. It finds what stays wrong until someone fixes it, such as a namespace that
 // doesn't exist or a missing permission, before a lease is created.
 func (r *InfisicalDynamicSecretLeaseReconciler) checkTargetsWritable(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease, targets []*corev1.Secret) error {
+	claimed, err := r.targetsClaimedByOthers(ctx, leaseCRD)
+	if err != nil {
+		return err
+	}
+
 	var errs []error
 	for i, target := range leaseCRD.Spec.Targets {
+		name := targetName(target)
+		if other, isClaimed := claimed[name]; isClaimed {
+			errs = append(errs, fmt.Errorf("unable to write target %s: InfisicalDynamicSecretLease %s writes to it already", name, other))
+			continue
+		}
 		if err := r.checkTargetWritable(ctx, leaseCRD, target, targets[i]); err != nil {
-			errs = append(errs, fmt.Errorf("unable to write target %s: %w", targetName(target), err))
+			errs = append(errs, fmt.Errorf("unable to write target %s: %w", name, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// targetsClaimedByOthers returns the targets that another InfisicalDynamicSecretLease
+// writes to as well, with the name of that resource. Two resources that write one Secret
+// would replace each other's lease forever, so the Secret belongs to the older resource.
+func (r *InfisicalDynamicSecretLeaseReconciler) targetsClaimedByOthers(ctx context.Context, leaseCRD *v1beta1.InfisicalDynamicSecretLease) (map[types.NamespacedName]types.NamespacedName, error) {
+	var leaseList v1beta1.InfisicalDynamicSecretLeaseList
+	if err := r.Client.List(ctx, &leaseList); err != nil {
+		return nil, fmt.Errorf("unable to list InfisicalDynamicSecretLeases: %w", err)
+	}
+
+	own := make(map[types.NamespacedName]bool, len(leaseCRD.Spec.Targets))
+	for _, target := range leaseCRD.Spec.Targets {
+		own[targetName(target)] = true
+	}
+
+	claimed := make(map[types.NamespacedName]types.NamespacedName)
+	for i := range leaseList.Items {
+		other := &leaseList.Items[i]
+		if client.ObjectKeyFromObject(other) == client.ObjectKeyFromObject(leaseCRD) || !other.DeletionTimestamp.IsZero() || !isOlder(other, leaseCRD) {
+			continue
+		}
+		for _, target := range other.Spec.Targets {
+			if name := targetName(target); own[name] {
+				claimed[name] = client.ObjectKeyFromObject(other)
+			}
+		}
+	}
+	return claimed, nil
+}
+
+// isOlder reports whether a was created before b. Resources created in the same second
+// are ordered by namespace and name, so that exactly one of two is the older one.
+func isOlder(a, b *v1beta1.InfisicalDynamicSecretLease) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return client.ObjectKeyFromObject(a).String() < client.ObjectKeyFromObject(b).String()
 }
 
 // checkTargetWritable asks the API server whether the target Secret can be created or

@@ -127,6 +127,8 @@ for rbac_file in "${HELM_DIR}/templates"/*-rbac.yaml; do
     
     # create a new file from scratch with exactly what we want
     {
+      # with scopedNamespaces these rules can't be granted by namespaced Roles (the resources are cluster-scoped), so skip the file
+      echo "{{- if not (and .Values.scopedNamespaces .Values.scopedRBAC) }}"
       # first section: Role/ClusterRole
       echo "apiVersion: rbac.authorization.k8s.io/v1"
       echo "{{- if and .Values.scopedNamespace .Values.scopedRBAC }}"
@@ -174,6 +176,7 @@ for rbac_file in "${HELM_DIR}/templates"/*-rbac.yaml; do
       
       # add the subjects section
       sed -n '/^subjects:/,$ p' "${rbac_file}.bkp"
+      echo "{{- end }}"
     } > "${rbac_file}.new"
 
     mv "${rbac_file}.new" "${rbac_file}"
@@ -274,7 +277,7 @@ for rbac_file in "${HELM_DIR}/templates/metrics-reader-rbac.yaml"; do
     echo "Adding scopedNamespace condition to $(basename "$rbac_file")"
     
     {
-      echo "{{- if not .Values.scopedNamespace }}"
+      echo '{{- if not (include "secrets-operator.scopedNamespaces" . | fromJson).list }}'
       cat "$rbac_file"
       echo ""
       echo "{{- end }}"

@@ -9,9 +9,14 @@ failed=0
 
 # check <description> <expected count> <pattern> <helm args...>
 check() {
-  local desc=$1 want=$2 pattern=$3 got
+  local desc=$1 want=$2 pattern=$3 rendered got
   shift 3
-  got=$(helm template test "$CHART" --namespace team-a "$@" | grep -cE "$pattern" || true)
+  if ! rendered=$(helm template test "$CHART" --namespace team-a "$@"); then
+    echo "FAIL: $desc (helm could not render the chart)"
+    failed=1
+    return
+  fi
+  got=$(grep -cE "$pattern" <<< "$rendered" || true)
   if [ "$got" -eq "$want" ]; then
     echo "ok: $desc"
   else

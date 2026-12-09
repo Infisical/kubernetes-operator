@@ -37,6 +37,7 @@ func NewTemplateContext(renderCtx RenderContext) TemplateContext {
 		ctx.mergedSecrets[s.SecretKey] = model.V1TemplateOptions{
 			Value:      s.SecretValue,
 			SecretPath: s.SecretPath,
+			Tags:       s.TagSlugs(),
 		}
 	}
 
@@ -138,6 +139,7 @@ func BuildSecretTree(ctx TemplateContext) *SecretTreeNode {
 				leaf.Secret = &model.V1TemplateOptions{
 					Value:      s.SecretValue,
 					SecretPath: s.SecretPath,
+					Tags:       s.TagSlugs(),
 				}
 			}
 		}

@@ -32,8 +32,9 @@ type SecretTemplateOptions struct {
 }
 
 type V1TemplateOptions struct {
-	Value      string `json:"value"`
-	SecretPath string `json:"secretPath"`
+	Value      string   `json:"value"`
+	SecretPath string   `json:"secretPath"`
+	Tags       []string `json:"tags"` // tag slugs
 }
 
 func (o V1TemplateOptions) String() string {

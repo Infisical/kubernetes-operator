@@ -63,6 +63,19 @@ var _ = Describe("ListSecrets", func() {
 		Expect(queries[1].Get("expandSecretReferences")).To(Equal("false"))
 	})
 
+	It("reads the tags of each secret", func() {
+		client := respondWith(http.StatusOK, map[string]string{"Content-Type": "application/json"}, `{"secrets":[
+			{"secretKey":"TAGGED","tags":[{"id":"1","slug":"private","name":"Private","color":"#fff"},{"id":"2","slug":"db","name":"db"}]},
+			{"secretKey":"UNTAGGED"}
+		]}`)
+
+		response, err := api.ListSecrets(client, api.ListSecretsRequest{ProjectId: projectID, EnvironmentSlug: environment, SecretPath: "/"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(response.Secrets).To(HaveLen(2))
+		Expect(response.Secrets[0].TagSlugs()).To(Equal([]string{"private", "db"}))
+		Expect(response.Secrets[1].TagSlugs()).To(BeEmpty())
+	})
+
 	DescribeTable("maps unsuccessful responses to the same errors as before",
 		func(status int, headers map[string]string, body string, check func(error)) {
 			_, err := api.ListSecrets(respondWith(status, headers, body), api.ListSecretsRequest{ProjectId: projectID, EnvironmentSlug: environment, SecretPath: "/"})

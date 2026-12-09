@@ -244,6 +244,58 @@ var _ = Describe("RenderBulkTemplate without secretFrom", func() {
 	})
 })
 
+var _ = Describe("Tags", func() {
+
+	ctx := v1.NewTemplateContext(v1.RenderContext{
+		RawSecrets: []api.Secret{
+			{SecretKey: "DB_HOST", SecretValue: "localhost", SecretPath: "/app"},
+			{SecretKey: "DB_PASSWORD", SecretValue: "hunter2", SecretPath: "/app", Tags: []api.SecretTag{{Slug: "private"}, {Slug: "db"}}},
+		},
+		MergedSecrets: []api.Secret{
+			{SecretKey: "DB_HOST", SecretValue: "localhost", SecretPath: "/app"},
+			{SecretKey: "DB_PASSWORD", SecretValue: "hunter2", SecretPath: "/app", Tags: []api.SecretTag{{Slug: "private"}, {Slug: "db"}}},
+		},
+	})
+
+	It("exposes the tag slugs of a secret", func() {
+		data, err := v1.RenderPerKeyTemplates(map[string]string{
+			"tags": `{{ join "," .DB_PASSWORD.Tags }}`,
+		}, ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(data).To(HaveKeyWithValue("tags", []byte("private,db")))
+	})
+
+	It("gives a secret without tags an empty list", func() {
+		data, err := v1.RenderPerKeyTemplates(map[string]string{
+			"count":   `{{ len .DB_HOST.Tags }}`,
+			"private": `{{ has "private" .DB_HOST.Tags }}`,
+		}, ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(data).To(HaveKeyWithValue("count", []byte("0")))
+		Expect(data).To(HaveKeyWithValue("private", []byte("false")))
+	})
+
+	It("skips secrets with a given tag when ranging over all secrets", func() {
+		tmpl := `{{- range $key, $secret := . }}
+{{- if not (has "private" $secret.Tags) }}
+{{ $key }}: "{{ $secret.Value }}"
+{{- end }}
+{{- end }}`
+
+		data, err := v1.RenderBulkTemplate(tmpl, ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(data).To(Equal(map[string][]byte{"DB_HOST": []byte("localhost")}))
+	})
+
+	It("exposes tags via secretFrom", func() {
+		data, err := v1.RenderPerKeyTemplates(map[string]string{
+			"private": `{{ has "private" (secretFrom "/app" "DB_PASSWORD").Tags }}`,
+		}, ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(data).To(HaveKeyWithValue("private", []byte("true")))
+	})
+})
+
 var _ = Describe("RenderPerKeyTemplates with secretFrom", func() {
 
 	It("resolves imported-only secret via secretFrom", func() {

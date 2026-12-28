@@ -59,6 +59,11 @@ func New(projectIDs []string, environments []string) *Server {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/auth/universal-auth/login", s.universalAuthLogin)
+	mux.HandleFunc("GET /api/v3/secrets/raw", s.listRawSecrets)
+	mux.HandleFunc("POST /api/v3/secrets/raw/{key}", s.createRawSecret)
+	mux.HandleFunc("PATCH /api/v3/secrets/raw/{key}", s.updateRawSecret)
+	mux.HandleFunc("DELETE /api/v3/secrets/raw/{key}", s.deleteRawSecret)
 	mux.HandleFunc("GET /api/v4/secrets", s.listSecrets)
 	mux.HandleFunc("PATCH /api/v4/secrets/batch", s.upsertSecrets)
 	mux.HandleFunc("DELETE /api/v4/secrets/batch", s.deleteSecrets)
@@ -107,6 +112,13 @@ func (s *Server) CreateSecret(projectID, environment, secretPath, key, value str
 	defer s.mu.Unlock()
 	s.createFolderLocked(projectID, environment, secretPath)
 	return s.createSecretLocked(projectID, environment, secretPath, key, value).ID
+}
+
+// EditSecret changes the value of a secret as if someone edited it in Infisical.
+func (s *Server) EditSecret(id, value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.secrets[id].Value = normalizeValue(value)
 }
 
 // DeleteSecret removes a secret as if someone deleted it in Infisical.

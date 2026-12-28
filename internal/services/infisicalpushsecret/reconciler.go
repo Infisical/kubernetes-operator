@@ -152,6 +152,21 @@ func (r *InfisicalPushSecretReconciler) processTemplatedSecrets(infisicalPushSec
 	return processedSecrets, nil
 }
 
+// shouldOverwriteExistingSecret decides whether a secret that already exists in Infisical is
+// overwritten when its value differs from the one being pushed. Replace always overwrites and
+// an explicit None never does, including secrets this resource created. When the policy is
+// unset, only the secrets this resource created are overwritten.
+func shouldOverwriteExistingSecret(updatePolicy string, managedByOperator bool) bool {
+	switch updatePolicy {
+	case string(constants.PUSH_SECRET_REPLACE_POLICY_ENABLED):
+		return true
+	case string(constants.PUSH_SECRET_REPLACE_POLICY_NONE):
+		return false
+	default:
+		return managedByOperator
+	}
+}
+
 func (r *InfisicalPushSecretReconciler) ReconcileInfisicalPushSecret(ctx context.Context, logger logr.Logger, infisicalPushSecret *v1alpha1.InfisicalPushSecret, resourceVariablesMap map[string]util.ResourceVariables) error {
 
 	resourceVariables := r.getResourceVariables(*infisicalPushSecret, resourceVariablesMap)
@@ -455,7 +470,7 @@ func (r *InfisicalPushSecretReconciler) ReconcileInfisicalPushSecret(ctx context
 
 				if secretValue != existingSecret.SecretValue {
 
-					if managedByOperator || updatePolicy == string(constants.PUSH_SECRET_REPLACE_POLICY_ENABLED) {
+					if shouldOverwriteExistingSecret(updatePolicy, managedByOperator) {
 						logger.Info(fmt.Sprintf("Secret with key [key=%s] has changed value. Updating secret in Infisical", secretKey))
 
 						updatedSecret, err := infisicalClient.Secrets().Update(infisicalSdk.UpdateSecretOptions{

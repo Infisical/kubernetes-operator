@@ -40,6 +40,7 @@ type PushSecretDeletionPolicy string
 
 const (
 	PUSH_SECRET_REPLACE_POLICY_ENABLED PushSecretReplacePolicy  = "Replace"
+	PUSH_SECRET_REPLACE_POLICY_NONE    PushSecretReplacePolicy  = "None"
 	PUSH_SECRET_DELETE_POLICY_ENABLED  PushSecretDeletionPolicy = "Delete"
 )
 
